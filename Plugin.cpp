@@ -37,6 +37,7 @@ public:
                                                   .withOutput("Output", AudioChannelSet::stereo(), true))
     {
         for (size_t i = 0; i < ids.size(); ++i) values[i] = state.getRawParameterValue(ids[i]);
+        for (auto& bin : spectrumBins) bin.store(0.0f, std::memory_order_relaxed);
     }
     const String getName() const override { return "dvd.warp"; }
     bool acceptsMidi() const override { return true; }
@@ -160,8 +161,6 @@ public:
         }
         midi.clear();
         clock = beat;
-        shownX.store(machine.shownPad.x);
-        shownY.store(machine.shownPad.y);
         shownLink.store(machine.shownPad.link);
         shownSmear.store(machine.shownSmear);
         shownBlend.store(machine.shownBlend);
@@ -202,7 +201,7 @@ public:
 
     AudioProcessorValueTreeState state {*this, nullptr, "DVD_WARP", layout()};
     std::atomic<unsigned> commands {0}, releaseMidi {0};
-    std::atomic<float> shownX {0.5f}, shownY {0.75f}, shownLink {0.48f}, spectrumLevel {0}, tailColour {0};
+    std::atomic<float> shownLink {0.48f}, spectrumLevel {0}, tailColour {0};
     std::array<std::atomic<float>, 24> spectrumBins {};
     std::atomic<bool> tailSignal {false}, frozenSpectrum {false};
     std::atomic<float> shownSmear {0}, shownRate {0}, shownBlend {0.5f};

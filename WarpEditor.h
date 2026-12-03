@@ -39,21 +39,6 @@ void box(Graphics& g, Rectangle<int> area, Colour fill, Colour border = ink)
     g.drawRect(area, 1);
 }
 
-void line(Graphics& g, Point<int> a, Point<int> b, Colour colour, int scale = 1)
-{
-    g.setColour(colour);
-    int dx = std::abs(b.x - a.x), dy = -std::abs(b.y - a.y);
-    int sx = a.x < b.x ? 1 : -1, sy = a.y < b.y ? 1 : -1, err = dx + dy;
-    for (;;)
-    {
-        g.fillRect(a.x * scale, a.y * scale, scale, scale);
-        if (a == b) break;
-        const int e = 2 * err;
-        if (e >= dy) { err += dy; a.x += sx; }
-        if (e <= dx) { err += dx; a.y += sy; }
-    }
-}
-
 class Look final : public LookAndFeel_V4
 {
 public:
@@ -65,14 +50,6 @@ public:
         setColour(PopupMenu::highlightedBackgroundColourId, red);
         setColour(PopupMenu::highlightedTextColourId, white);
         setColour(Label::textColourId, ink);
-        setColour(TextEditor::textColourId, ink);
-        setColour(TextEditor::backgroundColourId, white);
-        setColour(TextEditor::highlightColourId, red);
-        setColour(TextEditor::highlightedTextColourId, white);
-        setColour(Slider::textBoxTextColourId, ink);
-        setColour(Slider::textBoxBackgroundColourId, white);
-        setColour(Slider::textBoxOutlineColourId, grid);
-        setColour(Slider::textBoxHighlightColourId, red);
     }
 
     Font getComboBoxFont(ComboBox&) override { return mono(); }
@@ -104,28 +81,7 @@ public:
         }
     }
 
-    void drawLinearSlider(Graphics& g, int x, int y, int w, int h, float position,
-                          float, float, Slider::SliderStyle, Slider& slider) override
-    {
-        const auto middle = y + h / 2;
-        g.setColour(grid);
-        g.fillRect(x, middle, w, 1);
-        const auto origin = slider.getMinimum() < 0 ? x + w / 2 : x;
-        const auto end = roundToInt(position);
-        g.setColour(slider.isEnabled() ? red : grey);
-        g.fillRect(std::min(origin, end), middle - 1, std::abs(end - origin), 2);
-        g.setColour(slider.isEnabled() ? ink : grey);
-        g.fillRect(end - 2, middle - 5, 4, 10);
-    }
 
-    Label* createSliderTextBox(Slider& slider) override
-    {
-        auto* label = LookAndFeel_V4::createSliderTextBox(slider);
-        label->setColour(Label::textColourId, ink);
-        label->setColour(TextEditor::textColourId, ink);
-        label->setFont(mono());
-        return label;
-    }
 
 private:
     static Font mono() { return Font(FontOptions("JetBrains Mono", 12.0f, Font::plain).withFallbacks({"Consolas"})); }
@@ -351,6 +307,11 @@ public:
 
     void mouseDown(const MouseEvent& e) override
     {
+        if (Rectangle<int>{619, 62, 92, 85}.contains(e.getPosition()) && (p.flags.load() & 1) != 0)
+        {
+            p.commands.fetch_or(freeze);
+            return;
+        }
         if (e.x < 130 && e.y >= 405)
         {
             drag = Drag::rate;
@@ -604,7 +565,6 @@ public:
     {
         const auto bounds = getLocalBounds();
         box(g, bounds, white, (isMouseOver() || isMouseButtonDown()) ? red : ink);
-        if (!isEnabled()) g.setOpacity(0.48f);
         const auto morph = roundToInt(parameter(p, "morph"));
         const bool tail = parameter(p, "patch") > 0;
         auto kind = diagram;
@@ -623,11 +583,19 @@ public:
         else if (diagram == Diagram::seam && parameter(p, "follow") > 0) effective = p.sliceOverlap.load();
 
         text(g, ink, 12, title, {10, 4, getWidth() - 70, 22}, Justification::centredLeft, true);
-        const auto numeric = diagram == Diagram::transposition ? String(parameter(p, id), 1) + " ST"
+        const bool reading = p.playing.load() && !isMouseButtonDown();
+        if (reading && diagram == Diagram::bend) amount = p.shownLink.load();
+        if (reading && diagram == Diagram::transposition) amount = (p.shownRate.load() + 24) / 48;
+        const auto numeric = diagram == Diagram::transposition ? String(amount * 48 - 24, 1) + " ST"
                             : (diagram == Diagram::seam ? String(parameter(p, id), 0) + " MS"
                                                        : String(roundToInt(amount * 100)) + "%");
         text(g, ink, 11, numeric, {getWidth() - 67, 4, 56, 22}, Justification::centredRight);
         drawDiagram(g, bounds.reduced(8, 0).withTrimmedTop(28).withTrimmedBottom(8), kind, amount, effective);
+        if (!isEnabled())
+        {
+            g.setColour(white.withAlpha(0.55f));
+            g.fillRect(bounds.reduced(1));
+        }
     }
 
     void mouseDown(const MouseEvent& e) override

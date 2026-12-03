@@ -116,8 +116,8 @@ jobs:
           products=build/dvd_warp_artefacts/Release
           plugin="$products/VST3/dvd.warp.vst3"
           standalone="$products/Standalone/dvd.warp.app"
-          lipo -verify_arch arm64 x86_64 "$plugin/Contents/MacOS/dvd.warp"
-          lipo -verify_arch arm64 x86_64 "$standalone/Contents/MacOS/dvd.warp"
+          lipo "$plugin/Contents/MacOS/dvd.warp" -verify_arch arm64 x86_64
+          lipo "$standalone/Contents/MacOS/dvd.warp" -verify_arch arm64 x86_64
 
           mkdir -p build/package
           ditto "$plugin" build/package/dvd.warp.vst3

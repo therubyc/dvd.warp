@@ -1,0 +1,55 @@
+name: Build dvd.warp (Windows)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2022
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure CMake
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DWARP_BUILD_TEST=ON
+
+      - name: Build VST3 and Standalone
+        run: cmake --build build --config Release --parallel 2
+
+      - name: Run smoke test
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
+
+      - name: Collect Windows files
+        shell: pwsh
+        run: |
+          $builtProducts = 'build/dvd_warp_artefacts/Release'
+          $stagingDirectory = 'build/package-windows'
+          $ErrorActionPreference = 'Stop'
+          $standalone = Join-Path $builtProducts 'Standalone/dvd.warp.exe'
+          $bundle = Join-Path $builtProducts 'VST3/dvd.warp.vst3'
+          $plugin = Join-Path $bundle 'Contents/x86_64-win/dvd.warp.vst3'
+
+          foreach ($binary in @($standalone, $plugin)) {
+            if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+              throw "Missing build output: $binary"
+            }
+          }
+
+          New-Item -ItemType Directory -Path $stagingDirectory | Out-Null
+          Copy-Item -LiteralPath $standalone -Destination $stagingDirectory
+          Copy-Item -LiteralPath $bundle -Destination $stagingDirectory -Recurse
+          Copy-Item -LiteralPath 'README.md' -Destination $stagingDirectory
+
+      - name: Upload Windows ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: dvd-warp-win-x64
+          path: build/package-windows/
+          if-no-files-found: error

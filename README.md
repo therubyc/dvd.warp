@@ -24,11 +24,14 @@ Each archive contains the complete VST3 bundle, the Standalone app or executable
 
 ## The deck
 
-- Drag around the top disc to position the reader. With Walk or Skip enabled, drag left or right to offset the current step. The small arm under the stack controls speed and direction, with a stop at its centre. PITCH trims the speed in semitones.
-- Click a disc label to select it for FREEZE. Its captured bins appear in the spectrum ring. A second marker shows the unwarped read position when the spectrum is bending the real reader.
+- Drag around the top disc to position the reader. With Walk or Skip enabled, drag left or right to offset the current step. The RATE row controls speed and direction, with a stop at its centre. PITCH trims the speed in semitones.
+- Click a disc label to select it for FREEZE. Its held bins appear in the flat spectrum display. A second marker shows the unwarped read position when the spectrum is bending the real reader.
 - Solid lines carry audio. Dotted lines show control paths. In the Tail patch, the dotted return flashes when it changes the layer that Follow would otherwise have used.
 - Drag the Morph drawing to adjust the amount. The drawing changes with the target or Patch connection. Drag a transition drawing to set SPLICE, or hold Shift on any drawing for finer adjustment. Double-click a drawing to restore its default.
-- PRINT adds the selected tap as a recorded disc. The red arc shows the active recording. The disc can then be selected for another freeze.
+- PRINT adds the selected tap as a recorded disc. The red arc shows the active recording. The disc can then be selected for another freeze. Its grooves show the reader displacement recorded while printing. Use S beside a print to listen to that print by itself, in free playback or with Follow.
+
+- OUT shows a scrolling spectrum, a stereo vectorscope and separate left/right peaks. Red in the spectral history shows the output-minus-input signal. The readout above the discs shows the current generation and its sector or Follow step.
+- The Motion Buffer shows five recorded control lanes. The shaded window is the part saved by KEEP LAST. The playhead moves through the kept loop when the deck plays.
 
 ## Transport
 
@@ -39,20 +42,20 @@ Pausing holds the reader, steps, motion playback and the current print. The proc
 ## First session
 
 1. Open the Standalone app, click **DEMO**, then click **PLAY**. Turn down the monitor level if needed. In a DAW you can also insert the VST3 on an audio track, play a short source, then click **CAPTURE** to retain up to four beats of incoming sound.
-2. Drag on the record to move the reader through its current source. Drag the rate arm to change direction or stop the reader at the centre. **FREEZE** captures three frequency bands from nearby points on the red-framed row, centred around X. Click a source or print row to select it for the next freeze.
+2. Drag on the record to move the reader through its current source. Drag the RATE drawing to change direction or stop the reader at the centre. **FREEZE** captures three frequency bands from nearby points on the selected row, centred around X. Click a source or print row to select it for the next freeze.
 3. Drag the **MORPH** drawing with PATCH and SPECTRUM > POSITION selected while playing. This changes how strongly the spectrum moves the reader. **BASE BLEND** controls how much of each you hear when the Blend destination is inactive.
-4. Perform a motion and press **KEEP**. The most recent one, two or four four-beat bars are buffered continuously. Touch the pad to take over, then leave it still for the loop to return. Press **KEEP** again to stop the loop. The buffer runs with the transport stopped, too.
-5. Under **PRINT SOURCE**, pick **Spectrum** and click **PRINT**. The next four beats are recorded. Repeat with **Reader** or **Mix** to create a different layer. A second press finishes early once at least 1,024 samples have been recorded. On the fourth print the oldest print is replaced.
-6. Set **FOLLOW** to **Walk** or **Skip**. Walk advances across the 16 cells while rotating between available layers. Skip chooses a different layer/cell pair on every sixteenth. Enable **ALIGNED** in Skip to keep the sixteenth from the source grid and change the layer. The grid shows where the sequencer sent the reader. Raise **SLICE CROSSFADE** to overlap the old read head with the next one.
-7. Print the result again with **Mix** and play the new generation back through Follow. **INPUT** resumes input capture.
+4. Perform a motion and press **KEEP LAST**. The most recent one, two or four four-beat bars are buffered continuously. Touch the pad to take over, then leave it still for the loop to return. Press **STOP REPLAY** to stop the loop. The buffer runs with the transport stopped, too.
+5. Under **WRITE HEAD**, pick **SPEC** and click **PRINT**. The next four beats are recorded. Repeat with **READ** or **MIX** to create a different layer. A second press finishes early once at least 1,024 samples have been recorded. On the fourth print the oldest print is replaced.
+6. Set **FOLLOW** to **Walk** or **Skip**. Walk advances across the 16 cells while rotating between available layers. Skip chooses a different layer/cell pair on every sixteenth. Enable **ALIGN** in Skip to keep the sixteenth from the source grid and change the layer. The highlighted sector and the step readout show the destination. Raise **SPLICE** to overlap the old read head with the next one.
+7. Print the result again with **Mix** and play the new generation back through Follow. **BACK TO INPUT** resumes input capture.
 
 In Follow, pad X offsets the reader by up to two cells either way. Y changes playback speed and pitch inside the slice and reverses below the centre. The next slice still starts on the host's sixteenth-note clock. **KEEP** replays these moves as well. **READER / SPECTRUM** stays active, so turn toward Reader to isolate the slice performance or toward Spectrum to hear the background texture.
 
 ## Play the transitions
 
 - **Smear** extends the overlap between slices to up to 90% of a step (or the configured crossfade if it is longer, capped at 95%). It starts with a stereo echo at one and a half sixteenths and gradually opens a damped diffusion tail. Keep the slider down for the original tight cuts.
-- **Tail > next layer** measures the frequency balance of the tail before each step. Low-heavy tails favour the source and brighter tails favour newer prints. The **Interference** fader sets how often this choice overrides the normal pattern. The active cell carries a TAIL label when the patch selects the layer. With no audible tail or no prints, the normal selection runs.
-- **Tail Only** captures just the effects return when you press **Print**. Select a printed row and use **Freeze** to turn that generation into a new spectral source.
+- **Tail > next layer** measures the frequency balance of the tail before each step. Low-heavy tails favour the source and brighter tails favour newer prints. The **Interference** fader sets how often this choice overrides the normal pattern. The dashed return lights up when the patch selects a different layer. With no audible tail or no prints, the normal selection runs.
+- **TAIL** in the write head captures just the effects return when you press **Print**. Select a printed row and use **Freeze** to turn that generation into a new spectral source.
 - **Keep** captures XY, Smear and Interference as you play. Each of the two faders can temporarily take over its own recorded lane without interrupting XY.
 
 ## Live Rate and Morph

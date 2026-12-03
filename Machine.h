@@ -12,7 +12,16 @@ struct Controls
     float smear = 0;
     bool tailPatch = false, printTail = false;
     float rateShift = 0;
-    int morphMode = 0;
+    int morphMode = 0, solo = 0;
+};
+
+constexpr int tracePoints = 128;
+struct MotionTrace
+{
+    std::array<Move, tracePoints> points {};
+    float cursor = 0;
+    int first = tracePoints;
+    bool kept = false;
 };
 
 enum Command : unsigned { capture = 1, freeze = 2, keep = 4, print = 8, demo = 16, live = 32 };
@@ -29,6 +38,7 @@ public:
             layer.samples.assign(capacity, {});
             layer.length = layer.offset = 0;
         }
+        printBends = {};
         active = {1, 2, 3};
         spare = 4;
         count = write = filled = recorded = historyWrite = historySize = loopLength = 0;
@@ -70,9 +80,11 @@ public:
         routedTail = false;
     }
 
-    void placeReader(float phase, float x) noexcept
+    void placeReader(float phase, float x, int solo = 0) noexcept
     {
-        const auto length = layers[0].length;
+        const auto row = std::clamp(solo, 0, count);
+        const auto buffer = row == 0 ? 0 : active[static_cast<size_t>(row - 1)];
+        const auto length = layers[static_cast<size_t>(buffer)].length;
         if (length == 0) return;
         const auto halfWindow = std::min(512, length / 4);
         const auto cycle = length - halfWindow;
@@ -81,7 +93,7 @@ public:
                                          static_cast<double>(halfWindow), length - 1.0);
         scan = position - halfWindow - cycle * x;
         shownRead = shownBase = phaseOf(position / length);
-        shownLayer = 0;
+        shownLayer = row;
         shownSlice = std::min(15, static_cast<int>(shownRead * 16));
     }
 
@@ -96,6 +108,30 @@ public:
     float printProgress() const noexcept
     {
         return printing && printLength > 0 ? static_cast<float>(recorded) / printLength : 0.0f;
+    }
+
+    MotionTrace motionTrace(double bpm) const noexcept
+    {
+        MotionTrace trace;
+        trace.kept = loopLength > 0;
+        const int length = trace.kept ? loopLength : static_cast<int>(std::round(96000.0 / bpm));
+        const int start = trace.kept ? 0 : historyWrite - length;
+        const auto& samples = trace.kept ? loop : history;
+        for (int i = 0; i < tracePoints; ++i)
+        {
+            const int offset = i * (length - 1) / (tracePoints - 1);
+            if (!trace.kept && length - offset > historySize) continue;
+            trace.first = std::min(trace.first, i);
+            trace.points[static_cast<size_t>(i)] = samples[wrap(start + offset, samples.size())];
+        }
+        trace.cursor = trace.kept ? static_cast<float>(loopPosition) / loopLength : 1.0f;
+        return trace;
+    }
+
+    float printedBend(int row, int sector) const noexcept
+    {
+        if (row <= 0 || row > count) return 0;
+        return printBends[static_cast<size_t>(active[static_cast<size_t>(row - 1)])][static_cast<size_t>(sector)];
     }
 
     int activePrintTap() const noexcept { return printedTail ? 3 : printTap; }
@@ -172,6 +208,7 @@ public:
             {
                 printing = true;
                 recorded = 0;
+                printBends[static_cast<size_t>(spare)].fill(0);
                 printedTail = c.printTail;
                 printTap = c.printSource;
                 printLength = std::min(static_cast<int>(layers[spare].samples.size()),
@@ -257,7 +294,9 @@ public:
         position.link *= morphPatch;
         auto bend = c.tailPatch ? 0.0f : 0.11f * std::tanh(7.0f * envelope) * position.link;
         smoothedX += (position.x - smoothedX) * static_cast<float>(1.0 / (rate * 0.017));
-        auto& source = layers[0];
+        const auto solo = std::clamp(c.solo, 0, count);
+        const auto buffer = solo == 0 ? 0 : active[static_cast<size_t>(solo - 1)];
+        auto& source = layers[static_cast<size_t>(buffer)];
         const auto padSpeed = (position.y - 0.5f) * 4.0f;
         const auto speed = padSpeed * std::exp2(position.rateShift / 12.0f);
         shownBend = bend;
@@ -287,7 +326,7 @@ public:
         {
             lastMode = 0;
             routedTail = false;
-            shownLayer = 0;
+            shownLayer = solo;
             shownRead = phaseOf(head / source.length);
             shownBase = phaseOf((head - cycle * bend) / source.length);
             shownSlice = std::min(15, static_cast<int>(shownRead * 16));
@@ -304,15 +343,21 @@ public:
         const auto dry = reader * sourceGain + haze * spectralGain;
         const auto tail = diffusion.process(dry, position.smear, secondsPerStep);
         diffusion.analyse(tail);
-        auto result = dry * (1.0f - 0.48f * position.smear) + tail * position.smear;
+        const auto result = dry * (1.0f - 0.48f * position.smear) + tail * position.smear;
 
         if (printing)
         {
             auto printed = printedTail ? tail * position.smear : (printTap == 1 ? haze : (printTap == 2 ? reader : result));
+            const auto sector = static_cast<size_t>(16LL * recorded / printLength);
+            auto& depth = printBends[static_cast<size_t>(spare)][sector];
+            const auto phase = shownRead - shownBase;
+            const auto offset = phase - std::round(phase);
+            if (std::abs(offset) > std::abs(depth)) depth = offset;
             layers[spare].samples[static_cast<size_t>(recorded++)] = printed;
             if (recorded == printLength) finishPrint();
         }
-        lastWet = {std::tanh(result.l), std::tanh(result.r)};
+        const auto monitor = solo > 0 ? reader : result;
+        lastWet = {std::tanh(monitor.l), std::tanh(monitor.r)};
         return input * (1 - runMix) + lastWet * runMix;
     }
 
@@ -345,7 +390,8 @@ private:
 
     void finishPrint()
     {
-        auto& layer = layers[spare];
+        const auto printedBuffer = static_cast<size_t>(spare);
+        auto& layer = layers[printedBuffer];
         layer.length = recorded;
         layer.offset = 0;
         if (count < static_cast<int>(active.size())) std::swap(active[static_cast<size_t>(count++)], spare);
@@ -357,6 +403,11 @@ private:
             active[2] = spare;
             spare = older;
         }
+        // A manually finished print still occupies one full turn.
+        auto& depth = printBends[printedBuffer];
+        const auto original = depth;
+        for (size_t i = 0; i < depth.size(); ++i)
+            depth[i] = original[i * static_cast<size_t>(recorded) / static_cast<size_t>(printLength)];
         printing = false;
         if (freezeBuffer == spare) freezeBuffer = -1;
         lastMode = -1;
@@ -397,7 +448,8 @@ private:
         const auto y = position.y;
         auto step = static_cast<int64_t>(std::floor(beat * 4 + 0.000001));
         const auto phase = std::clamp(beat * 4 - static_cast<double>(step), 0.0, 1.0);
-        const auto change = lastMode != c.follow || step != lastStep;
+        const auto solo = std::clamp(c.solo, 0, count);
+        const auto change = lastMode != c.follow || step != lastStep || solo != lastSolo;
         if (change)
         {
             const auto total = (count + 1) * 16;
@@ -424,7 +476,7 @@ private:
                 const auto jump = 1 + static_cast<int>(rng % static_cast<uint32_t>(total - 1));
                 sequence = (sequence + jump) % total;
             }
-            routedTail = c.tailPatch && count > 0 && diffusion.hasSignal()
+            routedTail = solo == 0 && c.tailPatch && count > 0 && diffusion.hasSignal()
                          && nextRoutingValue() < position.link;
             auto chosen = sequence;
             if (routedTail)
@@ -434,10 +486,11 @@ private:
             }
             if (c.follow == 2 && lastMode == 2 && chosen == shownLayer * 16 + shownSlice)
                 chosen = (chosen / 16) * 16 + (chosen + 1) % 16;
+            if (solo != 0) chosen = solo * 16 + chosen % 16;
             if (routedTail && chosen / 16 != sequence / 16) ++tailEvent;
             shownLayer = chosen / 16;
             shownSlice = chosen % 16;
-            tailLayer = lastMode == c.follow ? lastLayer : -1;
+            tailLayer = lastMode == c.follow && solo == lastSolo ? lastLayer : -1;
             tailPosition = lastPosition + lastDelta;
             tailDelta = lastDelta;
             tailGain = lastReadGain;
@@ -451,6 +504,7 @@ private:
             const auto limitedOverlap = std::min(overlap, secondsPerStep * 0.95);
             seamTotal = seamRemaining = static_cast<int>(std::round(limitedOverlap * rate));
             shownOverlap = static_cast<float>(limitedOverlap / secondsPerStep);
+            lastSolo = solo;
             lastStep = step;
             lastMode = c.follow;
         }
@@ -492,6 +546,8 @@ private:
     }
 
     std::array<Layer, 5> layers;
+    std::array<std::array<float, 16>, 5> printBends {};
+    int lastSolo = 0;
     std::vector<Stereo> demoAudio;
     std::array<int, 3> active {1, 2, 3};
     std::array<Move, 10000> history {}, loop {};

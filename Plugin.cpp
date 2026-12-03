@@ -30,6 +30,13 @@ AudioProcessorValueTreeState::ParameterLayout layout()
     };
 }
 
+// The audio thread publishes bounded snapshots. FFT and drawing stay on the UI thread.
+struct MonitorFrame
+{
+    static constexpr int fftOrder = 10, size = 1 << fftOrder;
+    std::array<Stereo, size> input {}, output {};
+};
+
 class Processor final : public AudioProcessor
 {
 public:
@@ -38,6 +45,8 @@ public:
     {
         for (size_t i = 0; i < ids.size(); ++i) values[i] = state.getRawParameterValue(ids[i]);
         for (auto& bin : spectrumBins) bin.store(0.0f, std::memory_order_relaxed);
+        for (auto& disc : discBends)
+            for (auto& sector : disc) sector.store(0.0f, std::memory_order_relaxed);
     }
     const String getName() const override { return "dvd.warp"; }
     bool acceptsMidi() const override { return true; }
@@ -85,14 +94,14 @@ public:
         std::array<float, 5> axes;
         for (size_t i = 0; i < axes.size(); ++i)
         {
-            auto host = values[midiParameters[i]]->load();
-            if (host != previousHost[i])
+            const auto hostValue = values[midiParameters[i]]->load();
+            if (hostValue != previousHost[i])
             {
                 // A GUI gesture also releases its corresponding MIDI override below.
                 controlMoved[i] = false;
-                previousHost[i] = host;
+                previousHost[i] = hostValue;
             }
-            axes[i] = controlMoved[i] ? midiValues[i] : host;
+            axes[i] = controlMoved[i] ? midiValues[i] : hostValue;
         }
         auto release = releaseMidi.exchange(0);
         for (size_t i = 0; i < axes.size(); ++i)
@@ -110,15 +119,19 @@ public:
                     values[10]->load() > 0.5f, values[11]->load() > 0.5f, axes[4],
                     roundToInt(values[13]->load())};
         const auto queued = commands.exchange(0);
+        if (queued & (demo | live)) soloLayer.store(0);
+        c.solo = soloLayer.load();
         machine.trigger(queued, c, bpm);
         if (queued & (demo | live)) freezeLayer.store(0);
         const auto requestedPhase = manualPosition.exchange(-1.0f);
         if (requestedPhase >= 0 && c.follow == 0 && machine.frozen)
-            machine.placeReader(requestedPhase, c.pad.x);
+            machine.placeReader(requestedPhase, c.pad.x, c.solo);
         auto slider = midi.begin();
         const auto end = midi.end();
         auto* left = audio.getWritePointer(0);
         auto* right = audio.getNumChannels() > 1 ? audio.getWritePointer(1) : left;
+        const auto monitoring = monitorOpen.load(std::memory_order_relaxed);
+        if (!monitoring) monitorSample = motionSamples = 0;
         for (int i = 0; i < audio.getNumSamples(); ++i)
         {
             while (slider != end && (*slider).samplePosition <= i)
@@ -148,16 +161,42 @@ public:
                         case 36: machine.trigger(machine.frozen ? freeze : capture, c, bpm); break;
                         case 37: machine.trigger(keep, c, bpm); break;
                         case 38: machine.trigger(print, c, bpm); break;
-                        case 39: machine.trigger(live, c, bpm); break;
+                        case 39:
+                            soloLayer.store(0);
+                            c.solo = 0;
+                            machine.trigger(live, c, bpm);
+                            break;
                         default: break;
                     }
                 }
                 ++slider;
             }
-            auto output = machine.process({left[i], right[i]}, c, beat, bpm, running);
+            const Stereo input {left[i], right[i]};
+            auto output = machine.process(input, c, beat, bpm, running);
             if (left == right) left[i] = 0.5f * (output.l + output.r);
             else { left[i] = output.l; right[i] = output.r; }
+            if (monitoring)
+            {
+                monitor.input[static_cast<size_t>(monitorSample)] = input;
+                monitor.output[static_cast<size_t>(monitorSample++)] = {left[i], right[i]};
+                if (monitorSample == MonitorFrame::size)
+                {
+                    if (const auto slot = monitorQueue.write(1); slot.blockSize1 != 0)
+                        monitorFrames[static_cast<size_t>(slot.startIndex1)] = monitor;
+                    monitorSample = 0;
+                }
+            }
             beat += beatAdvance;
+        }
+        if (monitoring)
+        {
+            motionSamples += audio.getNumSamples();
+            if (motionSamples >= rate / 25)
+            {
+                if (const auto slot = motionQueue.write(1); slot.blockSize1 != 0)
+                    motionFrames[static_cast<size_t>(slot.startIndex1)] = machine.motionTrace(bpm);
+                motionSamples = 0;
+            }
         }
         midi.clear();
         clock = beat;
@@ -181,6 +220,11 @@ public:
         frozenSpectrum.store(machine.hasSpectrum());
         for (size_t i = 0; i < spectrumBins.size(); ++i)
             spectrumBins[i].store(machine.spectrumBins()[i], std::memory_order_relaxed);
+        if (monitoring)
+            for (size_t row = 0; row < discBends.size(); ++row)
+                for (size_t sector = 0; sector < discBends[row].size(); ++sector)
+                    discBends[row][sector].store(machine.printedBend(static_cast<int>(row + 1),
+                        static_cast<int>(sector)), std::memory_order_relaxed);
         shownLayer.store(machine.shownLayer);
         shownSlice.store(machine.shownSlice);
         flags.store((machine.frozen ? 1 : 0) | (machine.loopLength > 0 ? 2 : 0)
@@ -211,7 +255,13 @@ public:
     std::atomic<unsigned> freezeEvent {0}, tailEvent {0};
     std::atomic<bool> localPlay {false}, hostHold {false}, hasTransport {false}, playing {false};
     std::atomic<int> flags {0}, shownLayer {0}, shownSlice {0};
-    std::atomic<int> freezeLayer {0};
+    std::atomic<int> freezeLayer {0}, soloLayer {0};
+    std::array<std::array<std::atomic<float>, 16>, 3> discBends {};
+    std::atomic<bool> monitorOpen {false};
+    std::array<MonitorFrame, 64> monitorFrames {};
+    std::array<MotionTrace, 8> motionFrames {};
+    AbstractFifo monitorQueue {static_cast<int>(monitorFrames.size())};
+    AbstractFifo motionQueue {static_cast<int>(motionFrames.size())};
 
 private:
     static constexpr std::array<const char*, 14> ids {"x", "y", "link", "blend", "seam", "follow",
@@ -222,6 +272,8 @@ private:
     std::array<float, 5> midiValues {}, previousHost {};
     std::array<bool, 5> controlMoved {};
     Machine machine;
+    MonitorFrame monitor;
+    int monitorSample = 0, motionSamples = 0;
     double rate = 48000, clock = 0;
     bool hadHostBeat = false, wasPlaying = false;
 };

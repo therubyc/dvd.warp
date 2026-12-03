@@ -228,6 +228,27 @@ int main()
     ok &= require(machine.shownSlice == 13 && machine.printProgress() > pausedProgress,
                   "resume takes the host's sixteenth and continues the print");
 
+    // A selected print is the only layer visited, even when Walk is running.
+    machine.trigger(print, stoppedControls, bpm);
+    stoppedControls.solo = 1;
+    auto soloRead = false;
+    auto soloOnly = true;
+    for (int i = 0; i < 32; ++i)
+    {
+        machine.process({}, stoppedControls, 4.0 + i * 0.25, bpm, true);
+        soloOnly &= machine.shownLayer == 1;
+        soloRead |= machine.shownSlice == 15;
+    }
+    ok &= require(soloOnly && soloRead, "solo print retains the host sixteenth and stays on the selected layer");
+    stoppedControls.follow = 0;
+    machine.placeReader(0.35f, stoppedControls.pad.x, stoppedControls.solo);
+    machine.process({}, stoppedControls, 12.0, bpm, true);
+    ok &= require(machine.shownLayer == 1 && std::abs(machine.shownRead - 0.35f) < 0.1f,
+                  "solo print can be scrubbed in free mode");
+    const auto motionView = machine.motionTrace(bpm);
+    ok &= require(motionView.first < tracePoints && motionView.cursor >= 0.0f && motionView.cursor <= 1.0f,
+                  "motion view exposes captured history and its cursor");
+
     struct TestPlayHead final : juce::AudioPlayHead
     {
         juce::Optional<PositionInfo> getPosition() const override { return position; }

@@ -206,8 +206,39 @@ int main()
     ok &= require(audibleDifference(dryMorph, renderFollow(3, {0.5f, 0.75f, 0, 1}, 2)),
                   "Smear mode sweeps from dry to a diffused overlap");
 
+
+    machine.prepare(rate);
+    Controls stoppedControls;
+    stoppedControls.follow = 1;
+    machine.trigger(demo | print, stoppedControls, bpm);
+    for (int i = 0; i < 9000; ++i)
+        machine.process({}, stoppedControls, i * bpm / (60 * rate));
+    const auto stoppedAt = machine.shownRead;
+    const auto pausedSlice = machine.shownSlice;
+    const auto pausedProgress = machine.printProgress();
+    for (int i = 0; i < 1200; ++i)
+        machine.process({0.18f, -0.07f}, stoppedControls, 20.0, bpm, false);
+    const auto dryWhenPaused = machine.process({0.18f, -0.07f}, stoppedControls, 20.0, bpm, false);
+    ok &= require(machine.shownRead == stoppedAt && machine.shownSlice == pausedSlice
+                      && machine.printProgress() == pausedProgress,
+                  "pausing holds reader, Follow step and print");
+    ok &= require(dryWhenPaused.l == 0.18f && dryWhenPaused.r == -0.07f,
+                  "paused wet output returns to dry input after the ramp");
+    machine.process({}, stoppedControls, 3.25, bpm, true);
+    ok &= require(machine.shownSlice == 13 && machine.printProgress() > pausedProgress,
+                  "resume takes the host's sixteenth and continues the print");
+
+    struct TestPlayHead final : juce::AudioPlayHead
+    {
+        juce::Optional<PositionInfo> getPosition() const override { return position; }
+        PositionInfo position;
+    } testPlayHead;
+    testPlayHead.position.setBpm(bpm);
+    testPlayHead.position.setIsPlaying(true);
+
     juce::ScopedJuceInitialiser_GUI initialise;
     std::unique_ptr<juce::AudioProcessor> plugin(createPluginFilter());
+    plugin->setPlayHead(&testPlayHead);
     plugin->prepareToPlay(rate, 128);
     juce::AudioBuffer<float> block(2, 128);
     juce::MidiBuffer midi;
@@ -220,12 +251,29 @@ int main()
             block.setSample(0, i, static_cast<float>(n < 32 ? v : 0));
             block.setSample(1, i, static_cast<float>(n < 32 ? v : 0));
         }
+        testPlayHead.position.setPpqPosition(n * 128 * bpm / (60 * rate));
         if (n == 32 || n == 33) midi.addEvent(juce::MidiMessage::noteOn(1, 36, 1.0f), 0);
         if (n == 34) midi.addEvent(juce::MidiMessage::controllerEvent(1, 16, 95), 64);
         plugin->processBlock(block, midi);
         if (n > 40) outputPeak = std::max(outputPeak, static_cast<double>(block.getMagnitude(0, 128)));
     }
     ok &= require(outputPeak > 0.03, "plugin MIDI capture and playback after input stops");
+    testPlayHead.position.setIsPlaying(false);
+    for (int n = 0; n < 8; ++n)
+    {
+        block.clear();
+        plugin->processBlock(block, midi);
+    }
+    ok &= require(block.getMagnitude(0, 128) < 1.0e-6f, "host stop silences generated playback");
+    testPlayHead.position.setIsPlaying(true);
+    testPlayHead.position.setPpqPosition(8.0);
+    for (int n = 0; n < 8; ++n)
+    {
+        testPlayHead.position.setPpqPosition(8.0 + n * 128 * bpm / (60 * rate));
+        block.clear();
+        plugin->processBlock(block, midi);
+    }
+    ok &= require(block.getMagnitude(0, 128) > 0.01f, "host play restores processing after a seek");
     juce::MemoryBlock state;
     plugin->getStateInformation(state);
     ok &= require(state.getSize() > 0, "plugin reports parameter state");

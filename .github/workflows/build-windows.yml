@@ -2,6 +2,8 @@ name: Build dvd.warp
 
 on:
   workflow_dispatch:
+  push:
+    branches: [codex/warp-deck-check]
 
 permissions:
   contents: read

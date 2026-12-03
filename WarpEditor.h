@@ -131,151 +131,580 @@ private:
     static Font mono() { return Font(FontOptions("JetBrains Mono", 12.0f, Font::plain).withFallbacks({"Consolas"})); }
 };
 
-class Pad final : public Component, public SettableTooltipClient, private Timer
+
+float parameter(const Processor& p, const char* id)
+{
+    return p.state.getRawParameterValue(id)->load();
+}
+
+void stroke(Graphics& g, Point<float> start, Point<float> end, Colour colour, float width = 2)
+{
+    g.setColour(colour);
+    g.drawLine(start.x, start.y, end.x, end.y, width);
+}
+
+void wire(Graphics& g, std::initializer_list<Point<float>> corners, Colour colour, bool dotted)
+{
+    auto start = corners.begin();
+    for (auto end = start + 1; end != corners.end(); start = end++)
+    {
+        if (!dotted) { stroke(g, *start, *end, colour); continue; }
+        const float distance = start->getDistanceFrom(*end);
+        for (auto offset = 0.0f; offset < distance; offset += 10)
+        {
+            const auto delta = *end - *start;
+            stroke(g, *start + delta * (offset / distance),
+                   *start + delta * (std::min(offset + 5, distance) / distance), colour);
+        }
+    }
+}
+
+void marker(Graphics& g, Point<float> at, float radius, Colour centre, Colour edge)
+{
+    const Rectangle<float> b{at.x - radius, at.y - radius, radius * 2, radius * 2};
+    g.setColour(centre);
+    g.fillRect(b);
+    g.setColour(edge);
+    g.drawRect(b, 1);
+}
+
+Point<float> onRing(Point<float> centre, float rx, float ry, float phase)
+{
+    const float angle = (phase - 0.25f) * tau;
+    return centre + Point<float>{rx * std::cos(angle), ry * std::sin(angle)};
+}
+
+void arc(Graphics& g, Point<float> centre, float rx, float ry, float begin, float end, Colour colour)
+{
+    Path path;
+    path.startNewSubPath(onRing(centre, rx, ry, begin));
+    for (int i = 1; i <= 32; ++i)
+        path.lineTo(onRing(centre, rx, ry, begin + (end - begin) * i / 32.0f));
+    g.setColour(colour);
+    g.strokePath(path, PathStrokeType(2));
+}
+
+class ParamGesture
 {
 public:
-    explicit Pad(Processor& owner) : p(owner)
+    explicit ParamGesture(Processor& owner) : p(owner) {}
+    ~ParamGesture() { end(); }
+
+    void begin(const char* id, unsigned midiMask = 0)
     {
-        trail.fill({p.shownX.load(), p.shownY.load()});
-        setTooltip("drag across to move the reader and up or down for forward or reverse");
-        startTimerHz(30);
+        end();
+        value = p.state.getParameter(id);
+        mask = midiMask;
+        value->beginChangeGesture();
+        releaseMidi();
     }
 
-    void resized() override
+    void set(float normalized)
     {
-        raster = Image(Image::RGB, std::max(1, getWidth() / 2), std::max(1, getHeight() / 2), true);
+        if (value == nullptr) return;
+        value->setValueNotifyingHost(jlimit(0.0f, 1.0f, normalized));
+        releaseMidi();
+    }
+
+    void end()
+    {
+        if (value != nullptr) value->endChangeGesture();
+        value = nullptr;
+    }
+
+private:
+    void releaseMidi() const { if (mask != 0) p.releaseMidi.fetch_or(mask); }
+    Processor& p;
+    RangedAudioParameter* value = nullptr;
+    unsigned mask = 0;
+};
+
+class StackView final : public Component, public SettableTooltipClient
+{
+public:
+    explicit StackView(Processor& owner) : p(owner), gesture(owner)
+    {
+        setTooltip("drag the record to move the reader, or drag the pitch arm up and down");
+    }
+
+    void tick()
+    {
+        const auto freeze = p.freezeEvent.load();
+        const auto tail = p.tailEvent.load();
+        if (freeze != lastFreeze) freezeFlash = 9;
+        if (tail != lastTail) tailFlash = 7;
+        lastFreeze = freeze;
+        lastTail = tail;
+        freezeFlash = std::max(0, freezeFlash - 1);
+        tailFlash = std::max(0, tailFlash - 1);
+        repaint();
     }
 
     void paint(Graphics& g) override
     {
-        if (!raster.isValid()) return;
-        Graphics px(raster);
-        px.fillAll(white);
-        auto area = raster.getBounds().reduced(14, 15);
-        for (int i = 0; i <= 16; ++i)
+        box(g, getLocalBounds(), white);
+        g.setColour(well);
+        for (int y = 44; y < getHeight() - 34; y += 12)
+            for (int x = 20; x < getWidth() - 18; x += 12) g.fillRect(x, y, 2, 2);
+
+        const int flags = p.flags.load();
+        const int prints = flags >> 3;
+        const bool captured = (flags & 1) != 0;
+        const bool running = p.playing.load();
+        const bool following = parameter(p, "follow") > 0;
+        const bool frozenSpectrum = p.frozenSpectrum.load() && captured;
+        const bool tailPatch = parameter(p, "patch") > 0;
+        const bool patchActive = parameter(p, "morph") == 0;
+        const int selected = std::clamp(p.freezeLayer.load(), 0, prints);
+        const int active = std::clamp(p.shownLayer.load(), 0, prints);
+        const int slice = p.shownSlice.load();
+        const auto speed = p.readSpeed.load();
+
+        text(g, ink, 15, "WARP DECK", {20, 12, 214, 24}, Justification::centredLeft, true);
+        text(g, grey, 11, "AUDIO    /    CONTROL  - - -", {482, 14, 238, 20}, Justification::centredRight);
+        text(g, ink, 12, "SPECTRUM", {614, 48, 108, 16}, Justification::centred);
+        text(g, ink, 12, "SMEAR / TAIL", {610, 338, 114, 18}, Justification::centred);
+
+        if ((flags & 4) != 0)
         {
-            const auto x = area.getX() + i * (area.getWidth() - 1) / 16;
-            px.setColour(i % 4 == 0 ? grey : grid);
-            for (int y = area.getY(); y < area.getBottom(); y += 2) px.fillRect(x, y, 1, 1);
-        }
-        for (int i = 0; i <= 8; ++i)
-        {
-            const auto y = area.getY() + i * (area.getHeight() - 1) / 8;
-            px.setColour(i == 4 ? grey : grid);
-            for (int x = area.getX(); x < area.getRight(); x += 2) px.fillRect(x, y, 1, 1);
-        }
-        for (size_t i = 0; i < trail.size(); ++i)
-        {
-            auto a = point(trail[(head + i) % trail.size()], area);
-            px.setColour(i < trail.size() / 2 ? grid : grey);
-            px.fillRect(a.x, a.y, 1, 1);
+            const Point<float> pending{310, 402};
+            arc(g, pending, 221, 55, 0, 1, grid);
+            arc(g, pending, 221, 55, 0, p.printProgress.load(), red);
+            const auto tap = p.printTap.load();
+            const Point<float> from = tap == 1 ? Point<float>{665, 146}
+                                            : (tap == 2 ? Point<float>{536, 306}
+                                                        : (tap == 3 ? Point<float>{652, 386} : Point<float>{696, 464}));
+            wire(g, {from, {578, from.y}, {578, 402}, {529, 402}}, red, false);
         }
 
-        const auto active = point({p.shownX.load(), p.shownY.load()}, area);
-        line(px, {area.getX(), active.y}, {area.getRight() - 1, active.y}, grid);
-        line(px, {active.x, area.getY()}, {active.x, area.getBottom() - 1}, red);
-        px.setColour(red);
-        px.fillRect(active.x - 3, active.y - 3, 7, 7);
-        px.setColour(white);
-        px.fillRect(active.x - 1, active.y - 1, 3, 3);
+        for (int row = 3; row >= 0; --row)
+            drawDisc(g, row, captured && row <= prints, row == selected && captured,
+                     row == active && captured, slice, following && running);
 
-        g.setImageResamplingQuality(Graphics::lowResamplingQuality);
-        g.drawImage(raster, getLocalBounds().toFloat());
-        g.setColour(ink);
-        g.drawRect(getLocalBounds());
-        text(g, ink, 11, "FORWARD", {28, 4, 110, 22});
-        text(g, ink, 11, "REVERSE", {28, getHeight() - 26, 110, 22});
-        const bool follow = p.state.getRawParameterValue("follow")->load() > 0;
-        text(g, ink, 11, follow ? "SLICE OFFSET  >" : "SOURCE TIME  >", {getWidth() - 196, getHeight() - 26, 168, 22},
-             Justification::centredRight);
+        const auto c = discCentre(active);
+        const auto base = onRing(c, 209, 54, p.basePosition.load());
+        const auto read = onRing(c, 209, 54, p.readPosition.load());
+        const bool bends = captured && running && !tailPatch && std::abs(p.readBend.load()) > 0.0007f;
+        if (frozenSpectrum)
+        {
+            const auto origin = p.freezeOrigin.load();
+            if (origin >= 0)
+            {
+                const Point<float> source = onRing(discCentre(origin), 224, 59, 0.30f);
+                wire(g, {source, {572, source.y}, {572, 104}, {618, 104}}, freezeFlash > 0 ? red : grey, false);
+            }
+            if (!tailPatch && patchActive)
+                wire(g, {{620, 125}, {556, 125}, {556, read.y}, read}, bends ? red : grid, true);
+        }
+        if (tailPatch && patchActive)
+        {
+            const auto port = onRing(c, 224, 58, 0.24f);
+            wire(g, {{620, 380}, {549, 380}, {549, port.y}, port},
+                 running && tailFlash > 0 ? red : grey, true);
+        }
+
+        const Point<float> mixer{651, 258};
+        if (captured)
+            wire(g, {{c.x + 228, c.y + 10}, {590, c.y + 10}, {590, 258}, mixer},
+                 running && p.shownBlend.load() < 0.98f ? ink : grid, false);
+        if (frozenSpectrum)
+            wire(g, {{665, 145}, {665, 242}}, running && p.shownBlend.load() > 0.02f ? ink : grid, false);
+        wire(g, {{665, 274}, {665, 352}}, ink, false);
+        wire(g, {{665, 408}, {665, 465}, {702, 465}}, ink, false);
+        marker(g, {665, 258}, 13, white, ink);
+        stroke(g, {658, 258}, {672, 258}, ink);
+        stroke(g, {665, 251}, {665, 265}, ink);
+        text(g, ink, 10, "MIX", {687, 249, 47, 19});
+        text(g, ink, 10, "OUT", {702, 456, 30, 18});
+
+        drawSpectrum(g, frozenSpectrum, running);
+        drawTail(g);
+        if (captured)
+        {
+            if (bends)
+            {
+                marker(g, base, 5, white, ink);
+                stroke(g, base, read, red, 2);
+            }
+            const auto colour = running ? red : grey;
+            g.setColour(colour);
+            g.fillEllipse(read.x - 7, read.y - 7, 14, 14);
+            stroke(g, read, {read.x, read.y - 19}, colour);
+            marker(g, {read.x, read.y - 23}, 5, white, colour);
+        }
+
+        const auto rate = running ? speed : (parameter(p, "y") - 0.5f) * 4.0f;
+        const Point<float> pivot{42, 454}, grip{77, 454 - 18 * std::clamp(rate, -2.0f, 2.0f)};
+        stroke(g, {77, 412}, {77, 496}, grid);
+        stroke(g, pivot, grip, ink, 4);
+        marker(g, pivot, 6, white, ink);
+        marker(g, grip, 8, rate == 0 ? white : red, ink);
+        text(g, ink, 10, "RATE", {95, 445, 48, 19});
+        if (!captured)
+            text(g, ink, 13, "LOAD DEMO OR CAPTURE INPUT", {160, 456, 352, 24}, Justification::centred);
+        else if (!running)
+            text(g, grey, 12, "PAUSED", {260, 456, 148, 24}, Justification::centred);
+        else
+            text(g, ink, 11, (following ? "STEP " : "SECTOR ") + String(slice + 1).paddedLeft('0', 2),
+                 {254, 456, 170, 24}, Justification::centred);
     }
 
     void mouseDown(const MouseEvent& e) override
     {
-        p.releaseMidi.fetch_or(3);
-        p.state.getParameter("x")->beginChangeGesture();
-        p.state.getParameter("y")->beginChangeGesture();
-        move(e);
+        if (e.x < 130 && e.y >= 405)
+        {
+            drag = Drag::rate;
+            gesture.begin("y", 2);
+        }
+        else if (e.x >= 20 && e.x <= 151 && e.y >= 135 && e.y < 380)
+        {
+            const int row = std::clamp(roundToInt((e.y - 142.0f) / 75.0f), 0, 3);
+            const auto flags = p.flags.load();
+            if ((flags & 1) != 0 && row <= flags >> 3) p.freezeLayer.store(row);
+            repaint();
+            return;
+        }
+        else if (e.x >= 150 && e.x < 554 && e.y >= 63 && e.y <= 431)
+        {
+            drag = Drag::head;
+            gesture.begin("x", 1);
+        }
+        else return;
+
+        mouseDrag(e);
     }
 
-    void mouseDrag(const MouseEvent& e) override { move(e); }
-    void mouseUp(const MouseEvent&) override
+    void mouseDrag(const MouseEvent& e) override
     {
-        p.state.getParameter("x")->endChangeGesture();
-        p.state.getParameter("y")->endChangeGesture();
-    }
-
-private:
-    static Point<int> point(Move value, Rectangle<int> area)
-    {
-        return {area.getX() + roundToInt(value.x * (area.getWidth() - 1)),
-                area.getBottom() - 1 - roundToInt(value.y * (area.getHeight() - 1))};
-    }
-
-    void move(const MouseEvent& e)
-    {
-        auto area = getLocalBounds().reduced(28, 30).toFloat();
-        auto x = jlimit(0.0f, 1.0f, (e.position.x - area.getX()) / (area.getWidth() - 2));
-        auto y = jlimit(0.0f, 1.0f, (area.getBottom() - 2 - e.position.y) / (area.getHeight() - 2));
-        if (std::abs(y - 0.5f) < 0.012f) y = 0.5f;
-        p.state.getParameter("x")->setValueNotifyingHost(x);
-        p.state.getParameter("y")->setValueNotifyingHost(y);
-    }
-
-    void timerCallback() override
-    {
-        trail[head] = {p.shownX.load(), p.shownY.load()};
-        head = (head + 1) % trail.size();
+        if (drag == Drag::rate)
+        {
+            auto rate = 0.5f + (454 - e.position.y) / 84;
+            if (std::abs(rate - 0.5f) < 0.024f) rate = 0.5f;
+            gesture.set(rate);
+        }
+        else if (drag == Drag::head)
+        {
+            if (parameter(p, "follow") > 0)
+                gesture.set((e.position.x - 150) / 404);
+            else
+            {
+                const auto centre = discCentre(0);
+                const auto dx = (e.position.x - centre.x) / 224;
+                const auto dy = (e.position.y - centre.y) / 58;
+                if (std::abs(dx) + std::abs(dy) < 0.025f) return;
+                const auto angle = std::atan2(dy, dx) / tau + 0.25f;
+                const auto phase = angle - std::floor(angle);
+                gesture.set(phase);
+                p.manualPosition.store(phase);
+            }
+        }
         repaint();
     }
 
+    void mouseUp(const MouseEvent&) override
+    {
+        drag = Drag::none;
+        gesture.end();
+    }
+
+private:
+    enum class Drag { none, head, rate };
+    static Point<float> discCentre(int row) { return {310, 123.0f + 75.0f * row}; }
+
+    void drawDisc(Graphics& g, int row, bool available, bool selected, bool active, int slice, bool stepping)
+    {
+        const auto centre = discCentre(row);
+        const Rectangle<float> face{centre.x - 224, centre.y - 58, 448, 116};
+        const auto colour = available ? ink : grid;
+        const auto surface = available ? (active ? Colour{0xffeeeeee} : chip) : white;
+        g.setColour(available ? grey : chip);
+        g.fillEllipse(face.translated(0, 10));
+        g.setColour(colour);
+        g.drawEllipse(face.translated(0, 10), 1.5f);
+        g.setColour(surface);
+        g.fillEllipse(face);
+        g.setColour(selected ? red : colour);
+        g.drawEllipse(face, selected ? 2.5f : 1.5f);
+
+        for (int ring = 0; ring < 4; ++ring)
+        {
+            g.setColour(grid);
+            g.drawEllipse(face.reduced(29.0f + 33 * ring, 9.0f + 7 * ring), 1);
+        }
+        for (int step = 0; step < 16; ++step)
+        {
+            const auto phase = step / 16.0f;
+            const auto in = onRing(centre, 193, 49, phase);
+            const auto out = onRing(centre, 221, 56, phase);
+            stroke(g, in, out, step % 4 == 0 ? colour : grid, 1);
+        }
+        if (active && stepping)
+            arc(g, centre, 216, 55, (slice + 0.04f) / 16, (slice + 0.94f) / 16, red);
+
+        const auto labelY = roundToInt(centre.y + 19);
+        box(g, {20, labelY - 13, 69, 24}, selected ? red : white, available ? ink : grid);
+        const auto label = row == 0 ? String("SOURCE") : "PRINT " + String(row);
+        text(g, selected ? white : colour, 10, label, {23, labelY - 13, 63, 24}, Justification::centred);
+    }
+
+    void drawSpectrum(Graphics& g, bool hasSpectrum, bool running)
+    {
+        const Point<float> centre{665, 104};
+        const auto level = hasSpectrum ? p.spectrumLevel.load() : 0.0f;
+        const Rectangle<float> circle{625, 64, 80, 80};
+        g.setColour(hasSpectrum ? chip : white);
+        g.fillEllipse(circle);
+        g.setColour(hasSpectrum ? ink : grey);
+        g.drawEllipse(circle, 2);
+        for (int i = 0; i < 24; ++i)
+        {
+            const auto phase = i / 24.0f;
+            const auto magnitude = hasSpectrum ? p.spectrumBins[static_cast<size_t>(i)].load(std::memory_order_relaxed) : 0.0f;
+            const auto length = 35.0f - 26.0f * magnitude;
+            const auto colour = magnitude > 0.015f && ((running && level > 0.02f) || freezeFlash > 0)
+                              ? red : grid;
+            stroke(g, onRing(centre, length, length, phase), onRing(centre, 37, 37, phase), colour, 2);
+        }
+    }
+
+    void drawTail(Graphics& g)
+    {
+        const auto smear = p.shownSmear.load();
+        const auto colour = p.tailColour.load();
+        const bool active = p.playing.load() && p.tailSignal.load();
+        for (int i = 0; i < 4; ++i)
+        {
+            const float size = 10 + i * (6 + 4 * smear);
+            g.setColour(active && i < roundToInt(4 * colour) ? red : grid);
+            g.drawEllipse(665 - size, 380 - size * 0.62f, size * 2, size * 1.24f, i == 0 ? 2.0f : 1.0f);
+        }
+        marker(g, {665, 380}, 4, active ? ink : white, ink);
+    }
+
     Processor& p;
-    Image raster;
-    std::array<Move, 26> trail {};
-    size_t head = 0;
+    ParamGesture gesture;
+    Drag drag = Drag::none;
+    unsigned lastFreeze = 0, lastTail = 0;
+    int freezeFlash = 0, tailFlash = 0;
+};
+
+enum class Diagram { bend, route, blend, smear, seam, transposition };
+
+void drawDiagram(Graphics& g, Rectangle<int> area, Diagram diagram, float value, float effective)
+{
+    // Geometry is drawn in a shared 280 x 105 coordinate system.
+    Graphics::ScopedSaveState saved(g);
+    g.addTransform(AffineTransform::scale(area.getWidth() / 280.0f, area.getHeight() / 105.0f)
+                       .translated(static_cast<float>(area.getX()), static_cast<float>(area.getY())));
+    const Colour activeColour = red;
+    const auto live = jlimit(0.0f, 1.0f, effective);
+
+    switch (diagram)
+    {
+        case Diagram::bend:
+        {
+            const Point<float> c{140, 62};
+            arc(g, c, 107, 34, 0.79f, 1.21f, grid);
+            arc(g, c, 94, 26, 0.79f, 1.21f, ink);
+            const auto nominal = onRing(c, 107, 34, 1);
+            const auto actual = onRing(c, 107, 34, 1 + live * 0.22f);
+            const auto grip = onRing(c, 125, 43, 1 + value * 0.22f);
+            wire(g, {nominal, {nominal.x, 79}, {actual.x, 79}, actual}, grid, true);
+            marker(g, nominal, 5, white, ink);
+            marker(g, actual, 6, live > 0.001f ? activeColour : ink, ink);
+            stroke(g, grip, onRing(c, 84, 23, 1 + value * 0.22f), ink);
+            marker(g, grip, 7, white, activeColour);
+            break;
+        }
+        case Diagram::route:
+        {
+            for (int i = 0; i < 5; ++i)
+            {
+                const auto radius = 4.0f + i * 5;
+                g.setColour(i < roundToInt(live * 5) ? activeColour : grid);
+                g.drawEllipse(35 - radius, 52 - radius, radius * 2, radius * 2, 2);
+            }
+            wire(g, {{61, 52}, {179, 52}, {179, 30}, {207, 30}}, ink, true);
+            wire(g, {{179, 52}, {179, 74}, {207, 74}}, ink, true);
+            wire(g, {{179, 52}, {207, 52}}, ink, true);
+            const auto x = 70 + 97 * value;
+            marker(g, {x, 52}, 10, activeColour, ink);
+            for (int i = 0; i < 3; ++i)
+            {
+                g.setColour(chip);
+                g.fillEllipse(203, 23.0f + i * 22, 53, 14);
+                g.setColour(ink);
+                g.drawEllipse(203, 23.0f + i * 22, 53, 14, 1);
+            }
+            break;
+        }
+        case Diagram::blend:
+        {
+            const float edge = 235 - value * 190;
+            for (int x = 45; x <= 235; x += 4)
+            {
+                const float amplitude = x < edge ? 24 * std::sin(x * 0.17f) : 14 * std::cos(x * 0.79f);
+                stroke(g, {static_cast<float>(x), 49 - amplitude}, {static_cast<float>(x), 49 + amplitude},
+                       x < edge ? activeColour : ink, 2);
+            }
+            const auto liveEdge = 235 - live * 190;
+            stroke(g, {liveEdge, 27}, {liveEdge, 71}, grid, 2);
+            stroke(g, {edge, 17}, {edge, 83}, ink, 3);
+            marker(g, {edge, 83}, 7, activeColour, ink);
+            break;
+        }
+        case Diagram::smear:
+        case Diagram::seam:
+        {
+            const bool diffusion = diagram == Diagram::smear;
+            const auto length = 20 + value * 150;
+            const auto actual = 20 + live * 150;
+            stroke(g, {39, 78}, {241, 78}, grid);
+            stroke(g, {55, 78}, {55, 22}, ink, 3);
+            stroke(g, {55, 22}, {55 + length, 78}, ink);
+            stroke(g, {55 + length, 78}, {55 + length, 27}, grid);
+            stroke(g, {55, 78}, {55 + actual, 38}, activeColour);
+            marker(g, {55 + length, 78}, 7, white, activeColour);
+            if (diffusion)
+                for (int i = 1; i < 8; ++i)
+                {
+                    const auto x = 55 + i * actual / 7.0f;
+                    const auto height = (8 - i) * 4.0f;
+                    stroke(g, {x, 78}, {x, 78 - height}, activeColour);
+                }
+            break;
+        }
+        case Diagram::transposition:
+        {
+            const auto angle = 0.69f + value * 0.62f;
+            const Point<float> c{140, 73};
+            arc(g, c, 67, 55, 0.69f, 1.31f, grid);
+            for (int i = 0; i < 9; ++i)
+                stroke(g, onRing(c, 65, 53, 0.69f + 0.0775f * i),
+                          onRing(c, 72, 60, 0.69f + 0.0775f * i), ink);
+            stroke(g, c, onRing(c, 67, 55, angle), activeColour, 3);
+            marker(g, c, 6, white, ink);
+            break;
+        }
+    }
+}
+
+class DiagramControl final : public Component, public SettableTooltipClient
+{
+public:
+    DiagramControl(Processor& owner, const char* parameterId, const char* caption, Diagram kind,
+                   unsigned midiMask = 0)
+        : p(owner), gesture(owner), id(parameterId), label(caption), diagram(kind), mask(midiMask)
+    {
+        setTooltip("drag the drawing to adjust " + String(label).toLowerCase());
+        setMouseCursor(MouseCursor::LeftRightResizeCursor);
+    }
+
+    void paint(Graphics& g) override
+    {
+        const auto bounds = getLocalBounds();
+        box(g, bounds, white, (isMouseOver() || isMouseButtonDown()) ? red : ink);
+        if (!isEnabled()) g.setOpacity(0.48f);
+        const auto morph = roundToInt(parameter(p, "morph"));
+        const bool tail = parameter(p, "patch") > 0;
+        auto kind = diagram;
+        String title(label);
+        auto amount = current();
+        auto effective = amount;
+        if (diagram == Diagram::bend)
+        {
+            if (morph == 1) { kind = Diagram::blend; title = "BLEND"; effective = p.shownBlend.load(); }
+            else if (morph == 2) { kind = Diagram::smear; title = "SMEAR"; effective = p.shownSmear.load(); }
+            else if (tail) { kind = Diagram::route; title = "TAIL > NEXT LAYER"; effective = p.tailColour.load(); }
+            else { kind = Diagram::bend; title = "SPECTRUM > POSITION"; effective = std::abs(p.readBend.load()) / 0.11f; }
+        }
+        else if (diagram == Diagram::blend) effective = p.shownBlend.load();
+        else if (diagram == Diagram::smear) effective = p.shownSmear.load();
+        else if (diagram == Diagram::seam && parameter(p, "follow") > 0) effective = p.sliceOverlap.load();
+
+        text(g, ink, 12, title, {10, 4, getWidth() - 70, 22}, Justification::centredLeft, true);
+        const auto numeric = diagram == Diagram::transposition ? String(parameter(p, id), 1) + " ST"
+                            : (diagram == Diagram::seam ? String(parameter(p, id), 0) + " MS"
+                                                       : String(roundToInt(amount * 100)) + "%");
+        text(g, ink, 11, numeric, {getWidth() - 67, 4, 56, 22}, Justification::centredRight);
+        drawDiagram(g, bounds.reduced(8, 0).withTrimmedTop(28).withTrimmedBottom(8), kind, amount, effective);
+    }
+
+    void mouseDown(const MouseEvent& e) override
+    {
+        start = current();
+        dragStart = e.position;
+        gesture.begin(id, mask);
+    }
+    void mouseDrag(const MouseEvent& e) override
+    {
+        const auto delta = e.position - dragStart;
+        const auto divisor = e.mods.isShiftDown() ? 660.0f : 165.0f;
+        gesture.set(start + (delta.x - delta.y) / divisor);
+        repaint();
+    }
+    void mouseUp(const MouseEvent&) override { gesture.end(); }
+    void mouseDoubleClick(const MouseEvent&) override
+    {
+        gesture.begin(id, mask);
+        gesture.set(p.state.getParameter(id)->getDefaultValue());
+        gesture.end();
+    }
+
+private:
+    float current() const { return p.state.getParameter(id)->getValue(); }
+    Processor& p;
+    ParamGesture gesture;
+    const char* id;
+    const char* label;
+    Diagram diagram;
+    unsigned mask;
+    float start = 0;
+    Point<float> dragStart;
 };
 } // namespace warpUI
 
 class Editor final : public AudioProcessorEditor, private Timer
 {
 public:
-    explicit Editor(Processor& owner) : AudioProcessorEditor(owner), p(owner), pad(owner)
+    explicit Editor(Processor& owner)
+        : AudioProcessorEditor(owner), p(owner), stack(owner),
+          morphSurface(owner, "link", "PATCH", warpUI::Diagram::bend, 4),
+          rateSurface(owner, "rateShift", "PITCH", warpUI::Diagram::transposition, 16),
+          seamSurface(owner, "seam", "SPLICE", warpUI::Diagram::seam),
+          blendSurface(owner, "blend", "BASE BLEND", warpUI::Diagram::blend),
+          smearSurface(owner, "smear", "BASE SMEAR", warpUI::Diagram::smear, 8)
     {
         setLookAndFeel(&look);
-        addAndMakeVisible(pad);
-        bind(followMode, "follow", {"OFF", "WALK", "SKIP"}, "choose how the reader visits the 16 cells");
-        bind(align, "align", "in skip, keep the same sixteenth when changing layers");
-        bind(tailOnly, "printTail", "print just the echo and diffusion return");
-        bind(printSource, "print", {"MIX", "SPECTRUM", "READER"}, "choose what the next generation records");
-        bind(memory, "memory", {"1 BAR", "2 BARS", "4 BARS"}, "choose how much of the recent gesture keep replays");
-        bind(patch, "patch", {"SPECTRUM > POSITION", "TAIL > NEXT LAYER"}, "choose what moves the reader or selects the next layer");
-        bind(morph, "morph", {"PATCH", "BLEND", "SMEAR"}, "choose what the morph gesture controls");
-        bind(interference, "link", "", "drag to play the selected morph destination");
-        bind(mix, "blend", "", "balance the reader against the frozen spectrum");
-        bind(seam, "seam", " ms", "overlap consecutive slices");
-        bind(smear, "smear", "", "overlap slices and diffuse the echo tail");
-        bind(liveRate, "rateShift", " st", "trim reader speed and pitch together");
-        liveRate.setDoubleClickReturnValue(true, 0.0);
-        interference.onDragStart = [this] { p.releaseMidi.fetch_or(4); };
-        smear.onDragStart = [this] { p.releaseMidi.fetch_or(8); };
-        liveRate.onDragStart = [this] { p.releaseMidi.fetch_or(16); };
+        for (auto* component : std::array<Component*, 7>{&stack, &morphSurface, &rateSurface, &seamSurface,
+                                                          &blendSurface, &smearSurface, &playButton})
+            addAndMakeVisible(component);
 
-        addButton(demoButton, "DEMO", demo, "load a short sound to try the reader");
+        bind(followMode, "follow", {"OFF", "WALK", "SKIP"}, "choose how the reader visits the sixteen sectors");
+        bind(align, "align", "keep skips on the host's current sixteenth");
+        bind(tailOnly, "printTail", "print the diffusion return on its own");
+        bind(printSource, "print", {"MIX", "SPECTRUM", "READER"}, "choose the audio recorded onto the next disc");
+        bind(memory, "memory", {"1 BAR", "2 BARS", "4 BARS"}, "choose the duration recalled by keep");
+        bind(patch, "patch", {"SPECTRUM > POSITION", "TAIL > NEXT LAYER"}, "choose the control path in the deck");
+        bind(morph, "morph", {"PATCH", "BLEND", "SMEAR"}, "swap the picture and destination of the morph gesture");
+
+        addButton(demoButton, "DEMO", demo, "load the demo onto the source disc");
         addButton(captureButton, "CAPTURE", capture, "hold up to four beats of incoming sound");
-        addButton(freezeButton, "FREEZE", freeze, "freeze a spectrum from the framed source row");
-        addButton(keepButton, "KEEP", keep, "loop the recent pad and fader gestures");
-        addButton(printButton, "PRINT", print, "record a new four-beat generation");
-        addButton(liveButton, "LIVE", live, "return to live input capture");
-        for (int row = 0; row < 4; ++row)
+        addButton(freezeButton, "FREEZE", freeze, "freeze the selected disc into the spectrum ring");
+        addButton(keepButton, "KEEP", keep, "replay the recent gesture");
+        addButton(printButton, "PRINT", print, "record the selected tap onto the next disc");
+        addButton(liveButton, "INPUT", live, "return to live input capture");
+
+        playButton.setTooltip("start or pause locally, or hold the deck while the host is playing");
+        playButton.onClick = [this]
         {
-            auto& button = rows[static_cast<size_t>(row)];
-            button.setButtonText(row == 0 ? "SOURCE" : "PRINT " + String(row));
-            button.setTooltip("select this row as the source for freeze");
-            button.onClick = [this, row] { chooseLayer(row); };
-            addAndMakeVisible(button);
-        }
+            if (p.hasTransport.load()) p.hostHold.store(!p.hostHold.load());
+            else p.localPlay.store(!p.localPlay.load());
+            refresh();
+        };
+
+        setSize(1176, 720);
         refresh();
-        setSize(1280, 820);
         startTimerHz(30);
     }
 
@@ -283,286 +712,69 @@ public:
 
     void resized() override
     {
-        demoButton.setBounds(31, 108, 61, 25);
-        captureButton.setBounds(98, 108, 84, 25);
-        liveButton.setBounds(188, 108, 59, 25);
-        freezeButton.setBounds(602, 108, 73, 25);
-        printButton.setBounds(1174, 108, 76, 25);
+        playButton.setBounds(1016, 13, 144, 30);
+        stack.setBounds(14, 63, 746, 518);
+        demoButton.setBounds(14, 605, 60, 30);
+        captureButton.setBounds(80, 605, 83, 30);
+        liveButton.setBounds(169, 605, 65, 30);
+        freezeButton.setBounds(259, 605, 75, 30);
+        printButton.setBounds(359, 605, 86, 30);
+        printSource.setBounds(451, 605, 101, 30);
+        tailOnly.setBounds(558, 605, 81, 30);
+        keepButton.setBounds(789, 605, 90, 30);
+        memory.setBounds(886, 605, 112, 30);
+        followMode.setBounds(601, 13, 112, 30);
+        align.setBounds(719, 13, 83, 30);
 
-        pad.setBounds(30, 204, 732, 248);
-        liveRate.setBounds(42, 516, 212, 25);
-        smear.setBounds(283, 516, 212, 25);
-        memory.setBounds(524, 509, 117, 28);
-        keepButton.setBounds(649, 509, 101, 28);
-
-        patch.setBounds(810, 208, 236, 26);
-        morph.setBounds(1060, 208, 185, 26);
-        interference.setBounds(823, 308, 170, 23);
-        mix.setBounds(1050, 308, 182, 23);
-
-        followMode.setBounds(810, 398, 141, 27);
-        align.setBounds(958, 398, 91, 27);
-        seam.setBounds(1069, 455, 163, 23);
-
-        printSource.setBounds(170, 614, 122, 26);
-        tailOnly.setBounds(299, 614, 97, 26);
-        for (int row = 0; row < 4; ++row) rows[static_cast<size_t>(row)].setBounds(30, rowTop + row * rowPitch, 100, 23);
-    }
-
-    void mouseDown(const MouseEvent& e) override
-    {
-        if (e.x >= 142 && e.x < 1248 && e.y >= rowTop && e.y < rowTop + 4 * rowPitch)
-            chooseLayer((e.y - rowTop) / rowPitch);
+        morph.setBounds(789, 109, 110, 30);
+        patch.setBounds(906, 109, 243, 30);
+        morphSurface.setBounds(789, 156, 360, 185);
+        rateSurface.setBounds(789, 357, 176, 97);
+        seamSurface.setBounds(973, 357, 176, 97);
+        blendSurface.setBounds(789, 463, 176, 98);
+        smearSurface.setBounds(973, 463, 176, 98);
     }
 
     void paint(Graphics& g) override
     {
         using namespace warpUI;
-        const auto status = p.flags.load();
-        const bool captured = (status & 1) != 0;
-        const int prints = status >> 3;
-        const int selected = std::min(p.freezeLayer.load(), prints);
         g.fillAll(desk);
-        drawDesk(g);
-        text(g, white, 17, "dvd.warp", {16, 0, 120, 45}, Justification::centredLeft, true);
-        text(g, soft, 11, "V" + String(JucePlugin_VersionString), {114, 0, 96, 45});
-        text(g, white, 11, captured ? "CAPTURED" : "LIVE INPUT", {844, 0, 212, 45}, Justification::centredRight);
-        text(g, (status & 2) != 0 ? white : soft, 11, (status & 2) != 0 ? "MOTION LOOP" : "MOTION BUFFER",
-             {1092, 0, 172, 45}, Justification::centredRight);
+        g.setColour(deskDot);
+        for (int y = 55; y < 690; y += 8)
+            for (int x = 4; x < getWidth(); x += 8) g.fillRect(x, y, 2, 2);
 
-        drawSignal(g, selected, status);
-        frame(g, {16, 158, 760, 400}, "READER", "XY PERFORMANCE");
-        drawRate(g, {30, 464, 236, 82});
-        drawSmear(g, {271, 464, 236, 82});
-        tile(g, {512, 464, 250, 82}, "MOTION");
-        text(g, ink, 11, (status & 2) != 0 ? "replaying recent gestures" : "choose how much motion to keep",
-             {524, 485, 222, 18});
+        text(g, white, 24, "dvd.warp", {14, 7, 134, 43}, Justification::centredLeft, true);
+        text(g, soft, 11, "V" + String(JucePlugin_VersionString), {132, 15, 101, 28});
+        text(g, white, 11, "FOLLOW", {526, 13, 69, 30});
+        const auto transport = p.hasTransport.load() ? "HOST" : "LOCAL";
+        const auto status = p.playing.load() ? "PLAY" : "PAUSE";
+        text(g, white, 12, String(transport) + " / " + status, {855, 13, 150, 30}, Justification::centredRight);
+        g.setColour(rule);
+        g.fillRect(0, 52, getWidth(), 1);
+        frame(g, {774, 63, 388, 518}, "MORPH", "DRAG THE DRAWING");
+        text(g, ink, 10, "TARGET", {789, 88, 110, 19});
+        text(g, ink, 10, "PATCH", {906, 88, 231, 19});
 
-        frame(g, {792, 158, 472, 186}, "PATCH / MORPH");
-        text(g, ink, 11, "CONNECTION", {810, 184, 232, 21});
-        text(g, ink, 11, "MORPH TARGET", {1060, 184, 185, 21});
-        drawPatch(g, {810, 244, 208, 89});
-        drawBlend(g, {1031, 244, 214, 89});
-        frame(g, {792, 358, 472, 200}, "FOLLOW", "16 STEPS");
-        drawFollow(g, selected, captured);
-        drawGrid(g, status, selected);
+        text(g, soft, 10, "SOURCE", {14, 585, 142, 17});
+        text(g, soft, 10, "SPECTRUM", {259, 585, 95, 17});
+        text(g, soft, 10, "GENERATIONS", {359, 585, 180, 17});
+        text(g, soft, 10, "MOTION", {789, 585, 126, 17});
+        if ((p.flags.load() & 4) != 0)
+        {
+            box(g, {359, 644, 280, 8}, window);
+            g.setColour(red);
+            g.fillRect(360, 645, roundToInt(p.printProgress.load() * 278), 6);
+        }
 
         g.setColour(desk);
-        g.fillRect(0, 794, getWidth(), 26);
+        g.fillRect(0, 681, getWidth(), 39);
         g.setColour(rule);
-        g.fillRect(0, 794, getWidth(), 1);
-        text(g, white, 11, ">  " + hint(), {16, 797, getWidth() - 32, 20});
+        g.fillRect(0, 681, getWidth(), 1);
+        text(g, white, 11, hint(), {14, 685, getWidth() - 28, 29});
     }
 
 private:
     using State = AudioProcessorValueTreeState;
-    static constexpr int rowTop = 665, rowPitch = 29;
-
-    void drawDesk(Graphics& g)
-    {
-        using namespace warpUI;
-        g.setColour(deskDot);
-        for (int y = 52; y < 794; y += 8)
-            for (int x = 4; x < getWidth(); x += 8) g.fillRect(x, y, 2, 2);
-        g.setColour(rule);
-        g.fillRect(0, 45, getWidth(), 1);
-    }
-
-    void drawSignal(Graphics& g, int selected, int status)
-    {
-        using namespace warpUI;
-        frame(g, {16, 54, 1248, 88}, "SIGNAL", "STEREO");
-        text(g, ink, 12, "SOURCE", {31, 81, 210, 24});
-        text(g, ink, 12, "READER", {307, 81, 120, 24});
-        text(g, ink, 11, followMode.getSelectedId() > 1 ? "STEP GRID" : "XY / VARISPEED", {427, 81, 132, 24});
-        text(g, ink, 12, "SPECTRUM", {307, 108, 120, 25});
-        text(g, ink, 11, rowName(selected), {427, 108, 132, 25});
-        text(g, ink, 12, "MONITOR", {855, 81, 160, 24});
-        text(g, ink, 11, "READER + SPECTRUM", {855, 108, 167, 25});
-        text(g, ink, 12, "PRINT", {1040, 81, 206, 24});
-        text(g, ink, 11, (status & 4) != 0 ? "RECORDING" : String(status >> 3) + " / 3 GENERATIONS",
-             {1040, 108, 132, 25});
-
-        // The source feeds reader and spectrum in parallel. The two paths meet at print.
-        line(g, {258, 107}, {282, 107}, ink);
-        line(g, {282, 93}, {282, 120}, ink);
-        line(g, {282, 93}, {301, 93}, ink);
-        line(g, {282, 120}, {301, 120}, ink);
-        line(g, {686, 93}, {825, 93}, ink);
-        line(g, {686, 120}, {825, 120}, ink);
-        line(g, {825, 93}, {825, 120}, ink);
-        line(g, {825, 107}, {845, 107}, ink);
-        line(g, {841, 103}, {845, 107}, ink);
-        line(g, {841, 111}, {845, 107}, ink);
-        line(g, {1025, 85}, {1025, 133}, grey);
-    }
-
-    void tile(Graphics& g, Rectangle<int> bounds, const String& name, const Component* control = nullptr)
-    {
-        using namespace warpUI;
-        const bool active = control != nullptr && (control->isMouseOver(true) || control->hasKeyboardFocus(true));
-        box(g, bounds, white, active ? red : ink);
-        text(g, ink, 11, name, bounds.reduced(11, 0).removeFromTop(23));
-    }
-
-    void drawRate(Graphics& g, Rectangle<int> b)
-    {
-        using namespace warpUI;
-        tile(g, b, "LIVE RATE", &liveRate);
-        const int x0 = b.getX() + 14, y = b.getY() + 39;
-        constexpr int width = 206;
-        const float semitones = p.shownRate.load();
-        for (int x = 0; x < width; x += 2)
-        {
-            const auto position = static_cast<float>(x) / width;
-            const auto height = roundToInt(7 * std::sin(position * 6.2831853f * 3 * std::pow(2.0f, semitones / 12)));
-            g.setColour(semitones != 0.0f || liveRate.isMouseOver(true) ? red : ink);
-            g.fillRect(x0 + x, y - height, 2, 2);
-        }
-    }
-
-    void drawSmear(Graphics& g, Rectangle<int> b)
-    {
-        using namespace warpUI;
-        const bool mapped = morph.getSelectedId() == 3;
-        tile(g, b, mapped ? "SMEAR  [MORPH]" : "SMEAR", &smear);
-        const auto x0 = b.getX() + 14, y = b.getY() + 45;
-        const auto amount = mapped ? p.shownLink.load() : p.shownSmear.load();
-        for (int i = 0; i < 6; ++i)
-        {
-            g.setColour(ink);
-            g.fillRect(x0 + i * 36, y - 10, 2, 12);
-            const auto tail = roundToInt(amount * 32);
-            for (int x = 2; x < tail; x += 2)
-            {
-                const auto height = std::max(1, 8 - x / 4);
-                g.setColour(red);
-                g.fillRect(x0 + i * 36 + x, y - height, 1, height);
-            }
-        }
-    }
-
-    void drawPatch(Graphics& g, Rectangle<int> b)
-    {
-        using namespace warpUI;
-        tile(g, b, "MORPH AMOUNT", &interference);
-        const bool tail = patch.getSelectedId() == 2;
-        const auto target = morph.getSelectedId();
-        auto destination = target == 2 ? "BLEND" : (target == 3 ? "SMEAR" : (tail ? "LAYER" : "POSITION"));
-        auto source = target == 2 || target == 3 ? "GESTURE" : (tail ? "TAIL" : "SPECTRUM");
-        const int midpoint = b.getX() + 93, y = b.getY() + 41;
-        text(g, ink, 10, source, {b.getX() + 11, y - 10, 65, 20});
-        text(g, ink, 10, destination, {b.getRight() - 84, y - 10, 72, 20}, Justification::centredRight);
-        g.setColour(grid);
-        g.fillRect(midpoint - 20, y, 58, 2);
-        g.setColour(red);
-        g.fillRect(midpoint - 20, y, roundToInt(58 * p.shownLink.load()), 2);
-    }
-
-    void drawBlend(Graphics& g, Rectangle<int> b)
-    {
-        using namespace warpUI;
-        const bool mapped = morph.getSelectedId() == 2;
-        tile(g, b, mapped ? "READER / SPECTRUM  [MORPH]" : "READER / SPECTRUM", &mix);
-        const auto value = mapped ? p.shownLink.load() : static_cast<float>(mix.getValue());
-        auto band = b.reduced(12, 0).withY(b.getY() + 31).withHeight(20);
-        box(g, band, white);
-        const int division = band.getRight() - 1 - roundToInt(value * (band.getWidth() - 2));
-        constexpr int bayer[] {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
-        for (int y = band.getY() + 2; y < band.getBottom() - 1; y += 2)
-            for (int x = band.getX() + 2; x < band.getRight() - 1; x += 2)
-                if (bayer[(y / 2 % 4) * 4 + x / 2 % 4] < 7)
-                {
-                    g.setColour(x < division ? ink : red);
-                    g.fillRect(x, y, 1, 1);
-                }
-        g.setColour(red);
-        g.fillRect(division, band.getY() + 1, 1, band.getHeight() - 2);
-    }
-
-    void drawFollow(Graphics& g, int selected, bool captured)
-    {
-        using namespace warpUI;
-        tile(g, {1056, 389, 189, 94}, "SLICE CROSSFADE", &seam);
-        const int x = 1070, y = 440;
-        const int overlap = 1 + roundToInt(29 * seam.getValue() / 48.0);
-        line(g, {x, y - 10}, {x + 74, y - 10}, ink, 1);
-        line(g, {x + 74, y - 10}, {x + 74 + overlap, y + 5}, ink, 1);
-        line(g, {x + 74, y + 5}, {x + 74 + overlap, y - 10}, red, 1);
-        line(g, {x + 74 + overlap, y - 10}, {x + 159, y - 10}, red, 1);
-
-        text(g, ink, 11, "READ POSITION", {810, 441, 224, 18});
-        const auto active = captured && followMode.getSelectedId() > 1
-            ? rowName(p.shownLayer.load()) + " / STEP " + two(p.shownSlice.load() + 1)
-            : rowName(selected) + " / FREEZE SOURCE";
-        text(g, ink, 13, active, {810, 461, 225, 22});
-        box(g, {810, 498, 435, 45}, white);
-        const bool tail = patch.getSelectedId() == 2;
-        const String description = morph.getSelectedId() != 1
-            ? "choose patch as the morph target to route this signal"
-            : (tail ? "tail brightness chooses the next layer" : "spectrum level moves the reader");
-        text(g, ink, 11, description, {821, 501, 340, 23});
-        const int end = morph.getSelectedId() == 1 ? roundToInt(412 * p.shownLevel.load() * p.shownLink.load()) : 0;
-        g.setColour(grid);
-        g.fillRect(821, 531, 412, 2);
-        g.setColour(red);
-        g.fillRect(821, 531, end, 2);
-    }
-
-    void drawGrid(Graphics& g, int status, int selected)
-    {
-        using namespace warpUI;
-        const bool captured = (status & 1) != 0;
-        const bool following = captured && followMode.getSelectedId() > 1;
-        const auto activeLayer = p.shownLayer.load();
-        const auto activeStep = p.shownSlice.load();
-        const bool tailRouted = p.routedTail.load() && patch.getSelectedId() == 2;
-        frame(g, {16, 574, 1248, 208}, "GENERATIONS", "FRAME: FREEZE SOURCE     SOLID: ACTIVE STEP");
-        text(g, ink, 11, "PRINT SOURCE", {30, 614, 137, 26});
-        text(g, ink, 11, (status & 4) != 0 ? "printing the next row" : "choose a row to feed freeze",
-             {424, 614, 476, 26});
-        for (int step = 0; step < 16; ++step)
-            text(g, ink, 10, two(step + 1), {145 + step * 69, 643, 65, 19}, Justification::centred);
-        for (int row = 0; row < 4; ++row)
-        {
-            const auto yy = rowTop + row * rowPitch;
-            const bool available = captured && row <= (status >> 3);
-            if (available && row == selected)
-            {
-                g.setColour(red);
-                g.drawRect(140, yy - 2, 1108, 27, 2);
-            }
-            for (int step = 0; step < 16; ++step)
-            {
-                const auto active = following && available && row == activeLayer && step == activeStep;
-                const Rectangle<int> cell{145 + step * 69, yy + 2, 65, 19};
-                box(g, cell, active ? red : (available ? white : well), step % 4 == 0 ? grey : grid);
-                if (active && tailRouted) text(g, white, 10, "TAIL", cell, Justification::centred);
-            }
-        }
-    }
-
-    static String two(int value) { return String(value).paddedLeft('0', 2); }
-    static String rowName(int row) { return row == 0 ? "SOURCE" : "PRINT " + String(row); }
-
-    String hint()
-    {
-        if (auto* component = getComponentAt(getMouseXYRelative()))
-            for (; component != nullptr && component != this; component = component->getParentComponent())
-                if (auto* tip = dynamic_cast<SettableTooltipClient*>(component))
-                    if (tip->getTooltip().isNotEmpty()) return tip->getTooltip();
-        return "capture a source, move the reader, then freeze or print a generation";
-    }
-
-    void chooseLayer(int row)
-    {
-        const int status = p.flags.load();
-        if ((status & 1) != 0 && row <= (status >> 3))
-        {
-            p.freezeLayer.store(row);
-            repaint();
-        }
-    }
 
     void bind(ComboBox& box, const String& id, const StringArray& entries, const String& tooltip)
     {
@@ -570,9 +782,8 @@ private:
         box.setTooltip(tooltip);
         box.setColour(ComboBox::textColourId, warpUI::ink);
         addAndMakeVisible(box);
-        boxes.push_back(std::make_unique<State::ComboBoxAttachment>(p.state, id, box));
+        choices.push_back(std::make_unique<State::ComboBoxAttachment>(p.state, id, box));
     }
-
     void bind(TextButton& button, const String& id, const String& tooltip)
     {
         button.setTooltip(tooltip);
@@ -580,17 +791,6 @@ private:
         addAndMakeVisible(button);
         toggles.push_back(std::make_unique<State::ButtonAttachment>(p.state, id, button));
     }
-
-    void bind(Slider& slider, const String& id, const String& suffix, const String& tooltip)
-    {
-        addAndMakeVisible(slider);
-        slider.setSliderStyle(Slider::LinearHorizontal);
-        slider.setTextBoxStyle(Slider::TextBoxRight, false, 58, 20);
-        slider.setTextValueSuffix(suffix);
-        slider.setTooltip(tooltip);
-        sliders.push_back(std::make_unique<State::SliderAttachment>(p.state, id, slider));
-    }
-
     void addButton(TextButton& button, const String& title, unsigned command, const String& tooltip)
     {
         button.setButtonText(title);
@@ -599,42 +799,50 @@ private:
         addAndMakeVisible(button);
     }
 
+    String hint()
+    {
+        for (auto* child = getComponentAt(getMouseXYRelative()); child != nullptr && child != this;
+             child = child->getParentComponent())
+            if (auto* tip = dynamic_cast<SettableTooltipClient*>(child))
+                if (tip->getTooltip().isNotEmpty()) return tip->getTooltip();
+        return "select a disc at its left edge and freeze it into spectrum";
+    }
+
     void refresh()
     {
-        auto status = p.flags.load();
-        const bool captured = (status & 1) != 0;
+        const auto flags = p.flags.load();
+        const bool captured = (flags & 1) != 0;
+        const bool host = p.hasTransport.load();
+        const bool paused = host ? p.hostHold.load() : !p.localPlay.load();
+        playButton.setButtonText(host ? (paused ? "FOLLOW HOST" : "HOLD DECK") : (paused ? "PLAY" : "PAUSE"));
+        playButton.setToggleState(!paused && p.playing.load(), dontSendNotification);
         align.setEnabled(followMode.getSelectedId() == 3);
-        printSource.setEnabled(!tailOnly.getToggleState());
+        printSource.setEnabled(!tailOnly.getToggleState() && (flags & 4) == 0);
+        tailOnly.setEnabled((flags & 4) == 0);
         captureButton.setEnabled(!captured);
         freezeButton.setEnabled(captured);
         printButton.setEnabled(captured);
-        keepButton.setToggleState((status & 2) != 0, dontSendNotification);
-        printButton.setToggleState((status & 4) != 0, dontSendNotification);
-        for (size_t row = 0; row < rows.size(); ++row)
-        {
-            auto& button = rows[row];
-            button.setEnabled(captured && static_cast<int>(row) <= (status >> 3));
-            button.setToggleState(captured && static_cast<int>(row) == std::min(p.freezeLayer.load(), status >> 3),
-                                  dontSendNotification);
-        }
+        keepButton.setToggleState((flags & 2) != 0, dontSendNotification);
+        printButton.setToggleState((flags & 4) != 0, dontSendNotification);
+        printButton.setButtonText((flags & 4) != 0 ? "FINISH" : "PRINT");
+        blendSurface.setEnabled(morph.getSelectedId() != 2);
+        smearSurface.setEnabled(morph.getSelectedId() != 3);
     }
 
     void timerCallback() override
     {
         refresh();
+        stack.tick();
         repaint();
     }
 
     Processor& p;
     warpUI::Look look;
-    warpUI::Pad pad;
-    Slider interference, mix, seam, smear, liveRate;
+    warpUI::StackView stack;
+    warpUI::DiagramControl morphSurface, rateSurface, seamSurface, blendSurface, smearSurface;
     ComboBox followMode, printSource, memory, patch, morph;
     TextButton align{"ALIGNED"}, tailOnly{"TAIL ONLY"};
-    TextButton demoButton, captureButton, freezeButton, keepButton, printButton, liveButton;
-    std::array<TextButton, 4> rows;
-    std::vector<std::unique_ptr<State::ComboBoxAttachment>> boxes;
-    std::vector<std::unique_ptr<State::SliderAttachment>> sliders;
+    TextButton demoButton, captureButton, freezeButton, keepButton, printButton, liveButton, playButton;
+    std::vector<std::unique_ptr<State::ComboBoxAttachment>> choices;
     std::vector<std::unique_ptr<State::ButtonAttachment>> toggles;
 };
-

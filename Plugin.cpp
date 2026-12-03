@@ -1,5 +1,6 @@
 #include "Machine.h"
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <initializer_list>
 
 namespace
 {
@@ -50,6 +51,7 @@ public:
     {
         rate = sampleRate;
         clock = 0;
+        hadHostBeat = wasPlaying = false;
         controlMoved.fill(false);
         machine.prepare(sampleRate);
     }
@@ -64,14 +66,21 @@ public:
     void processBlock(AudioBuffer<float>& audio, MidiBuffer& midi) override
     {
         ScopedNoDenormals noDenormals;
-        double bpm = 120, beat = clock;
-        if (auto* playhead = getPlayHead())
-            if (auto pos = playhead->getPosition())
-            {
-                bpm = std::clamp(pos->getBpm().orFallback(120.0), 20.0, 400.0);
-                if (pos->getIsPlaying()) beat = pos->getPpqPosition().orFallback(beat);
-            }
-        const auto beatAdvance = bpm / (60.0 * rate);
+        const auto* playhead = getPlayHead();
+        const auto host = wrapperType == wrapperType_Standalone || playhead == nullptr
+            ? Optional<AudioPlayHead::PositionInfo>{} : playhead->getPosition();
+        const auto ppq = host ? host->getPpqPosition() : Optional<double>{};
+        const auto bpm = host ? std::clamp(host->getBpm().orFallback(120.0), 20.0, 400.0) : 120.0;
+        const bool running = host ? host->getIsPlaying() && !hostHold.load() : localPlay.load();
+        const double beatAdvance = running ? bpm / (60.0 * rate) : 0.0;
+        double beat = running && ppq ? *ppq : clock;
+        const double seekTolerance = std::max(1.0e-4, beatAdvance * 4);
+        if (running && (!wasPlaying || (ppq && hadHostBeat && std::abs(beat - clock) > seekTolerance)))
+            machine.seek();
+        wasPlaying = running;
+        hadHostBeat = running && static_cast<bool>(ppq);
+        hasTransport.store(static_cast<bool>(host));
+        playing.store(running);
         std::array<float, 5> axes;
         for (size_t i = 0; i < axes.size(); ++i)
         {
@@ -99,7 +108,12 @@ public:
                     1 << roundToInt(values[7]->load()), freezeLayer.load(), axes[3],
                     values[10]->load() > 0.5f, values[11]->load() > 0.5f, axes[4],
                     roundToInt(values[13]->load())};
-        machine.trigger(commands.exchange(0), c, bpm);
+        const auto queued = commands.exchange(0);
+        machine.trigger(queued, c, bpm);
+        if (queued & (demo | live)) freezeLayer.store(0);
+        const auto requestedPhase = manualPosition.exchange(-1.0f);
+        if (requestedPhase >= 0 && c.follow == 0 && machine.frozen)
+            machine.placeReader(requestedPhase, c.pad.x);
         auto slider = midi.begin();
         const auto end = midi.end();
         auto* left = audio.getWritePointer(0);
@@ -149,10 +163,25 @@ public:
         shownX.store(machine.shownPad.x);
         shownY.store(machine.shownPad.y);
         shownLink.store(machine.shownPad.link);
-        shownSmear.store(machine.shownPad.smear);
+        shownSmear.store(machine.shownSmear);
+        shownBlend.store(machine.shownBlend);
+        readPosition.store(machine.shownRead);
+        basePosition.store(machine.shownBase);
+        readBend.store(machine.shownBend);
+        readSpeed.store(machine.shownSpeed);
+        sliceOverlap.store(machine.shownOverlap);
+        printProgress.store(machine.printProgress());
+        printTap.store(machine.activePrintTap());
+        freezeOrigin.store(machine.frozenLayer());
+        freezeEvent.store(machine.freezeEvent);
+        tailEvent.store(machine.tailEvent);
         shownRate.store(machine.shownPad.rateShift);
-        shownLevel.store(c.tailPatch ? machine.tailColour() : machine.follower());
-        routedTail.store(machine.routedTail);
+        spectrumLevel.store(machine.follower());
+        tailColour.store(machine.tailColour());
+        tailSignal.store(machine.tailHasSignal());
+        frozenSpectrum.store(machine.hasSpectrum());
+        for (size_t i = 0; i < spectrumBins.size(); ++i)
+            spectrumBins[i].store(machine.spectrumBins()[i], std::memory_order_relaxed);
         shownLayer.store(machine.shownLayer);
         shownSlice.store(machine.shownSlice);
         flags.store((machine.frozen ? 1 : 0) | (machine.loopLength > 0 ? 2 : 0)
@@ -173,9 +202,15 @@ public:
 
     AudioProcessorValueTreeState state {*this, nullptr, "DVD_WARP", layout()};
     std::atomic<unsigned> commands {0}, releaseMidi {0};
-    std::atomic<float> shownX {0.5f}, shownY {0.75f}, shownLink {0.48f}, shownLevel {0};
-    std::atomic<float> shownSmear {0}, shownRate {0};
-    std::atomic<bool> routedTail {false};
+    std::atomic<float> shownX {0.5f}, shownY {0.75f}, shownLink {0.48f}, spectrumLevel {0}, tailColour {0};
+    std::array<std::atomic<float>, 24> spectrumBins {};
+    std::atomic<bool> tailSignal {false}, frozenSpectrum {false};
+    std::atomic<float> shownSmear {0}, shownRate {0}, shownBlend {0.5f};
+    std::atomic<float> readPosition {0.5f}, basePosition {0.5f}, readBend {0}, readSpeed {0}, sliceOverlap {0};
+    std::atomic<float> printProgress {0}, manualPosition {-1.0f};
+    std::atomic<int> printTap {0}, freezeOrigin {-1};
+    std::atomic<unsigned> freezeEvent {0}, tailEvent {0};
+    std::atomic<bool> localPlay {false}, hostHold {false}, hasTransport {false}, playing {false};
     std::atomic<int> flags {0}, shownLayer {0}, shownSlice {0};
     std::atomic<int> freezeLayer {0};
 
@@ -189,6 +224,7 @@ private:
     std::array<bool, 5> controlMoved {};
     Machine machine;
     double rate = 48000, clock = 0;
+    bool hadHostBeat = false, wasPlaying = false;
 };
 
 #include "WarpEditor.h"

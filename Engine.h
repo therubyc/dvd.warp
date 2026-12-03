@@ -44,6 +44,7 @@ public:
     void reset()
     {
         ready = false;
+        magnitudes.fill(0);
         cursor = clock = 0;
         for (auto& channel : overlap) channel.fill(0);
     }
@@ -51,6 +52,7 @@ public:
     void capture(const Layer& source, float x)
     {
         if (source.length < fftSize) return;
+        magnitudes.fill(0);
         for (int channel = 0; channel < 2; ++channel)
         {
             for (int band = 0; band < 3; ++band)
@@ -78,14 +80,21 @@ public:
                             float expected = tau * static_cast<float>(k * hop) / fftSize;
                             partial.advance = expected + std::remainder(angle - partial.analysis - expected, tau);
                             partial.magnitude = std::abs(value);
+                            const auto displayBin = std::min(23, static_cast<int>(std::log2(static_cast<float>(k)) * (24.0f / 9)));
+                            magnitudes[static_cast<size_t>(displayBin)] += partial.magnitude * partial.magnitude;
                             if (!ready) partial.phase = angle;
                         }
                     }
                 }
             }
         }
+        for (auto& magnitude : magnitudes)
+            magnitude = std::min(1.0f, std::sqrt(magnitude) * 0.025f);
         ready = true;
     }
+
+    bool isReady() const noexcept { return ready; }
+    const std::array<float, 24>& displayBins() const noexcept { return magnitudes; }
 
     Stereo next(float y)
     {
@@ -120,6 +129,7 @@ public:
 private:
     struct Partial { float analysis = 0, advance = 0, magnitude = 0, phase = 0; };
     juce::dsp::FFT fft {10};
+    std::array<float, 24> magnitudes {};
     std::array<float, fftSize> window {};
     std::array<std::complex<float>, fftSize> time {}, frequency {};
     std::array<std::array<float, fftSize>, 2> overlap {};

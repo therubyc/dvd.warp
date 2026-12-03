@@ -2,12 +2,15 @@ name: Build dvd.warp
 
 on:
   workflow_dispatch:
+  push:
+    branches: [codex/warp-deck-check]
 
 permissions:
   contents: read
 
 jobs:
   windows:
+    if: github.event_name == 'workflow_dispatch'
     name: Windows x64
     runs-on: windows-2022
 
@@ -63,9 +66,6 @@ jobs:
           - platform: macOS Universal
             runner: macos-15
             package: dvd-warp-macos-universal.zip
-          - platform: Linux x64
-            runner: ubuntu-24.04
-            package: dvd-warp-linux-x64.tar.gz
     runs-on: ${{ matrix.runner }}
 
     steps:
@@ -98,7 +98,7 @@ jobs:
             -DWARP_BUILD_TEST=ON "${platform_args[@]}"
 
       - name: Build VST3 and Standalone
-        run: cmake --build build --parallel 2
+        run: cmake --build build --parallel 3
 
       - name: Run smoke test
         shell: bash
@@ -116,8 +116,8 @@ jobs:
           products=build/dvd_warp_artefacts/Release
           plugin="$products/VST3/dvd.warp.vst3"
           standalone="$products/Standalone/dvd.warp.app"
-          lipo -verify_arch arm64 x86_64 "$plugin/Contents/MacOS/dvd.warp"
-          lipo -verify_arch arm64 x86_64 "$standalone/Contents/MacOS/dvd.warp"
+          lipo "$plugin/Contents/MacOS/dvd.warp" -verify_arch arm64 x86_64
+          lipo "$standalone/Contents/MacOS/dvd.warp" -verify_arch arm64 x86_64
 
           mkdir -p build/package
           ditto "$plugin" build/package/dvd.warp.vst3

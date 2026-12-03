@@ -8,6 +8,12 @@ Extract the ZIP before opening the app. For DAW use, copy the complete **dvd.war
 
 [Download dvd-warp-0.3.1-win-x64.zip](https://github.com/therubyc/dvd.warp/blob/downloads/dvd-warp-0.3.1-win-x64.zip) using **Download raw file** on GitHub. The ZIP contains the VST3 bundle and the Standalone app.
 
+## Build on demand with GitHub Actions
+
+Open [Build dvd.warp (Windows)](https://github.com/therubyc/dvd.warp/actions/workflows/build-windows.yml), select **Run workflow**, choose the branch (normally **main**), and confirm with **Run workflow**.
+
+The workflow builds Windows x64, runs the smoke test, and uploads **dvd-warp-win-x64** under **Artifacts** at the bottom of the run summary. The artifact downloads as a ZIP with the complete VST3 bundle, the Standalone app, and this README. Builds only start when dispatched manually.
+
 ## The window
 
 - **Signal** puts the source, parallel reader and spectrum paths, monitor, and print in reading order.

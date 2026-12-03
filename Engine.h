@@ -1,0 +1,131 @@
+#pragma once
+#include <juce_dsp/juce_dsp.h>
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace warp
+{
+constexpr int fftSize = 1024, hop = 256, bins = fftSize / 2 + 1;
+constexpr float tau = juce::MathConstants<float>::twoPi;
+
+struct Stereo
+{
+    float l = 0, r = 0;
+    Stereo operator*(float v) const { return {l * v, r * v}; }
+    Stereo operator+(Stereo v) const { return {l + v.l, r + v.r}; }
+};
+
+struct Layer
+{
+    std::vector<Stereo> samples;
+    int length = 0, offset = 0;
+    Stereo read(double index) const
+    {
+        if (length == 0) return {};
+        index -= std::floor(index / length) * length;
+        auto i = static_cast<int>(index);
+        auto f = static_cast<float>(index - i);
+        auto first = (static_cast<size_t>(offset) + static_cast<size_t>(i)) % samples.size();
+        auto second = (static_cast<size_t>(offset) + static_cast<size_t>((i + 1) % length)) % samples.size();
+        return samples[first] * (1 - f) + samples[second] * f;
+    }
+};
+
+class Spectral
+{
+public:
+    Spectral()
+    {
+        for (size_t i = 0; i < window.size(); ++i)
+            window[i] = 0.5f - 0.5f * std::cos(tau * static_cast<float>(i) / fftSize);
+    }
+
+    void reset()
+    {
+        ready = false;
+        cursor = clock = 0;
+        for (auto& channel : overlap) channel.fill(0);
+    }
+
+    void capture(const Layer& source, float x)
+    {
+        if (source.length < fftSize) return;
+        for (int channel = 0; channel < 2; ++channel)
+        {
+            for (int band = 0; band < 3; ++band)
+            {
+                auto centre = (x + 0.13 * (band - 1)) * source.length;
+                for (int frame = 0; frame < 2; ++frame)
+                {
+                    for (int i = 0; i < fftSize; ++i)
+                    {
+                        auto s = source.read(centre - fftSize / 2 + i + frame * hop);
+                        time[static_cast<size_t>(i)] = {(channel == 0 ? s.l : s.r) * window[static_cast<size_t>(i)], 0};
+                    }
+                    fft.perform(time.data(), frequency.data(), false);
+                    for (int k = 1; k < bins - 1; ++k)
+                    {
+                        int binBand = k < 8 ? 0 : (k < 54 ? 1 : 2);
+                        if (binBand != band) continue;
+                        auto& partial = voices[static_cast<size_t>(channel)][static_cast<size_t>(k)];
+                        const auto value = frequency[static_cast<size_t>(k)];
+                        auto angle = std::arg(value);
+                        if (frame == 0)
+                            partial.analysis = angle;
+                        else
+                        {
+                            float expected = tau * static_cast<float>(k * hop) / fftSize;
+                            partial.advance = expected + std::remainder(angle - partial.analysis - expected, tau);
+                            partial.magnitude = std::abs(value);
+                            if (!ready) partial.phase = angle;
+                        }
+                    }
+                }
+            }
+        }
+        ready = true;
+    }
+
+    Stereo next(float y)
+    {
+        if (!ready) return {};
+        if (clock == 0)
+        {
+            for (int channel = 0; channel < 2; ++channel)
+            {
+                frequency[0] = frequency[bins - 1] = {};
+                for (int k = 1; k < bins - 1; ++k)
+                {
+                    auto& p = voices[static_cast<size_t>(channel)][static_cast<size_t>(k)];
+                    auto weight = k < 8 ? 1.15f - 0.75f * y : (k < 54 ? 1.0f : 0.4f + 1.05f * y);
+                    frequency[static_cast<size_t>(k)] = std::polar(p.magnitude * weight, p.phase);
+                    frequency[static_cast<size_t>(fftSize - k)] = std::conj(frequency[static_cast<size_t>(k)]);
+                    p.phase = std::remainder(p.phase + p.advance, tau);
+                }
+                fft.perform(frequency.data(), time.data(), true);
+                for (int i = 0; i < fftSize; ++i)
+                    overlap[static_cast<size_t>(channel)][static_cast<size_t>((cursor + i) % fftSize)] +=
+                        time[static_cast<size_t>(i)].real() * window[static_cast<size_t>(i)] / 1.5f;
+            }
+        }
+        auto i = static_cast<size_t>(cursor);
+        Stereo output {overlap[0][i], overlap[1][i]};
+        overlap[0][i] = overlap[1][i] = 0;
+        cursor = (cursor + 1) % fftSize;
+        clock = (clock + 1) % hop;
+        return output;
+    }
+
+private:
+    struct Partial { float analysis = 0, advance = 0, magnitude = 0, phase = 0; };
+    juce::dsp::FFT fft {10};
+    std::array<float, fftSize> window {};
+    std::array<std::complex<float>, fftSize> time {}, frequency {};
+    std::array<std::array<float, fftSize>, 2> overlap {};
+    std::array<std::array<Partial, bins>, 2> voices {};
+    int cursor = 0, clock = 0;
+    bool ready = false;
+};
+}
+

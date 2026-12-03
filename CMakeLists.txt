@@ -24,10 +24,11 @@ juce_add_plugin(dvd_warp
     FORMATS VST3 Standalone
     PRODUCT_NAME "dvd.warp"
 )
+juce_add_binary_data(warp_art SOURCES art/discs.png)
 target_sources(dvd_warp PRIVATE Plugin.cpp WarpEditor.h)
 target_compile_features(dvd_warp PRIVATE cxx_std_17)
 target_compile_definitions(dvd_warp PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
-target_link_libraries(dvd_warp PRIVATE juce::juce_audio_utils juce::juce_dsp
+target_link_libraries(dvd_warp PRIVATE warp_art juce::juce_audio_utils juce::juce_dsp
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 
 option(WARP_BUILD_TEST "Build the in-process DSP smoke test" OFF)

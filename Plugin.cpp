@@ -1,3 +1,4 @@
+#include "BinaryData.h"
 #include "Machine.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <initializer_list>

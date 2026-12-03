@@ -1,6 +1,6 @@
 # dvd.warp · Prototype 0.3.1
 
-Stereo audio effect for Windows (VST3 and Standalone). The DVD has a source and three printed generations. A moving reader and a frozen spectrum share the source. The spectrum's amplitude can warp the reader position. The Follow mode plays sixteenths across generations.
+Stereo audio effect with VST3 and Standalone builds for Windows, macOS, and Linux. The DVD has a source and three printed generations. A moving reader and a frozen spectrum share the source. The spectrum's amplitude can warp the reader position. The Follow mode plays sixteenths across generations.
 
 Extract the ZIP before opening the app. For DAW use, copy the complete **dvd.warp.vst3** bundle into a VST3 folder scanned by your host.
 
@@ -10,9 +10,17 @@ Extract the ZIP before opening the app. For DAW use, copy the complete **dvd.war
 
 ## Build on demand with GitHub Actions
 
-Open [Build dvd.warp (Windows)](https://github.com/therubyc/dvd.warp/actions/workflows/build-windows.yml), select **Run workflow**, choose the branch (normally **main**), and confirm with **Run workflow**.
+Open [Build dvd.warp](https://github.com/therubyc/dvd.warp/actions/workflows/build-windows.yml), select **Run workflow**, choose the branch (normally **main**), and confirm with **Run workflow**.
 
-The workflow builds Windows x64, runs the smoke test, and uploads **dvd-warp-win-x64** under **Artifacts** at the bottom of the run summary. The artifact downloads as a ZIP with the complete VST3 bundle, the Standalone app, and this README. Builds only start when dispatched manually.
+Each manual run builds all three platforms in parallel and runs a smoke test for each build. The downloads appear under **Artifacts** in the run summary.
+
+| Platform | Download |
+| --- | --- |
+| Windows x64 | `dvd-warp-win-x64.zip` |
+| macOS 11 or later, Apple Silicon and Intel | `dvd-warp-macos-universal.zip` |
+| Linux x64, built on Ubuntu 24.04 | `dvd-warp-linux-x64.tar.gz` |
+
+Each archive contains the complete VST3 bundle, the Standalone app or executable, and this README. The macOS build is not notarized.
 
 ## The window
 
@@ -63,7 +71,7 @@ MIDI must reach the plugin. In a host, Time, Rate and Interference can also be m
 - The prototype has two selectable machine connections. Follow mode works across the source and actual printed buffers. Each is mapped over 16 cells, so a short capture or print plays stretched to the grid by resampling.
 - The motion recorder samples XY and both performance faders at roughly 100 Hz and uses the tempo at Keep to choose the history window. Motion playback retains its recorded speed. The Follow grid tracks the host's quarter-note timeline during playback and free-runs when stopped.
 - Spectral Freeze is a held spectral texture. Extreme stretch and a general-purpose patchbay are later engines.
-- Windows x64 binaries are supplied. The macOS build and Ableton host behaviour require a separate check.
+- Behaviour inside Ableton Live requires a separate host test.
 
 ## Build from source
 

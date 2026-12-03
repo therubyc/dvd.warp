@@ -154,7 +154,7 @@ public:
                 }
                 ++slider;
             }
-            auto output = machine.process({left[i], right[i]}, c, beat, bpm);
+            auto output = machine.process({left[i], right[i]}, c, beat, bpm, running);
             if (left == right) left[i] = 0.5f * (output.l + output.r);
             else { left[i] = output.l; right[i] = output.r; }
             beat += beatAdvance;

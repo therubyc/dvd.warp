@@ -53,7 +53,52 @@ public:
         morphPatch = 1;
         morphBlend = morphSmear = 0;
         routedTail = false;
+        shownRead = shownBase = 0.5f;
+        shownBend = shownSpeed = shownSmear = shownOverlap = 0;
+        shownBlend = 0.5f;
+        freezeEvent = tailEvent = 0;
+        freezeBuffer = -1;
+        wasRunning = true;
+        runMix = 1;
+        lastWet = {};
     }
+
+    void seek() noexcept
+    {
+        lastMode = -1;
+        seamRemaining = 0;
+        routedTail = false;
+    }
+
+    void placeReader(float phase, float x) noexcept
+    {
+        const auto length = layers[0].length;
+        if (length == 0) return;
+        const auto halfWindow = std::min(512, length / 4);
+        const auto cycle = length - halfWindow;
+        smoothedX = x;
+        const auto position = std::clamp(static_cast<double>(phase) * length,
+                                         static_cast<double>(halfWindow), length - 1.0);
+        scan = position - halfWindow - cycle * x;
+        shownRead = shownBase = phaseOf(position / length);
+        shownLayer = 0;
+        shownSlice = std::min(15, static_cast<int>(shownRead * 16));
+    }
+
+    int frozenLayer() const noexcept
+    {
+        if (freezeBuffer == 0) return 0;
+        for (int i = 0; i < count; ++i)
+            if (active[static_cast<size_t>(i)] == freezeBuffer) return i + 1;
+        return -1;
+    }
+
+    float printProgress() const noexcept
+    {
+        return printing && printLength > 0 ? static_cast<float>(recorded) / printLength : 0.0f;
+    }
+
+    int activePrintTap() const noexcept { return printedTail ? 3 : printTap; }
 
     void trigger(unsigned command, const Controls& c, double bpm)
     {
@@ -71,6 +116,8 @@ public:
             frozen = true;
             resetReader(c.pad.x);
             spectral.capture(layer, c.pad.x);
+            freezeBuffer = 0;
+            ++freezeEvent;
         }
         if (command & live)
         {
@@ -80,6 +127,7 @@ public:
             write = filled = 0;
             spectral.reset();
             diffusion.reset();
+            freezeBuffer = -1;
         }
         if ((command & capture) && !frozen && filled >= fftSize)
         {
@@ -95,6 +143,11 @@ public:
             const auto selection = std::clamp(c.spectralSource, 0, count);
             const auto layer = selection == 0 ? 0 : active[static_cast<size_t>(selection - 1)];
             spectral.capture(layers[static_cast<size_t>(layer)], previousPad.x);
+            if (layers[static_cast<size_t>(layer)].length >= fftSize)
+            {
+                freezeBuffer = layer;
+                ++freezeEvent;
+            }
         }
         if (command & keep)
         {
@@ -127,7 +180,7 @@ public:
         }
     }
 
-    Stereo process(Stereo input, const Controls& c, double beat, double bpm = 120.0)
+    Stereo process(Stereo input, const Controls& c, double beat, double bpm = 120.0, bool running = true)
     {
         if (!frozen)
         {
@@ -145,7 +198,7 @@ public:
         if (std::abs(previousInput.link - c.link) > 0.00005f) linkHold = takeoverTime;
         if (std::abs(previousInput.rateShift - c.rateShift) > 0.00005f) rateHold = takeoverTime;
         previousInput = target;
-        if (loopLength > 0)
+        if (running && loopLength > 0)
         {
             const auto saved = loop[static_cast<size_t>(loopPosition)];
             if (motionHold == 0) { target.x = saved.x; target.y = saved.y; }
@@ -167,7 +220,7 @@ public:
 
         if (clock == 0)
         {
-            if (loopLength > 0) loopPosition = (loopPosition + 1) % loopLength;
+            if (running && loopLength > 0) loopPosition = (loopPosition + 1) % loopLength;
             history[static_cast<size_t>(historyWrite)] = previousInput;
             historyWrite = (historyWrite + 1) % static_cast<int>(history.size());
             historySize = std::min(historySize + 1, static_cast<int>(history.size()));
@@ -175,7 +228,22 @@ public:
             shownPad = position;
         }
         clock = (clock + 1) % std::max(1, static_cast<int>(std::round(rate / 100.0)));
-        if (!frozen) return input;
+        if (!frozen) { lastWet = input; return input; }
+
+        const auto ramp = static_cast<float>(1.0 / std::max(1.0, rate * 0.008));
+        if (!running)
+        {
+            wasRunning = false;
+            runMix = std::max(0.0f, runMix - ramp);
+            return input * (1 - runMix) + lastWet * runMix;
+        }
+        if (!wasRunning)
+        {
+            seek();
+            runMix = 0;
+        }
+        wasRunning = true;
+        runMix = std::min(1.0f, runMix + ramp);
 
         auto haze = spectral.next(position.y);
         auto level = 0.5f * (std::abs(haze.l) + std::abs(haze.r));
@@ -192,6 +260,10 @@ public:
         auto& source = layers[0];
         const auto padSpeed = (position.y - 0.5f) * 4.0f;
         const auto speed = padSpeed * std::exp2(position.rateShift / 12.0f);
+        shownBend = bend;
+        shownSpeed = speed;
+        shownBlend = blend;
+        shownSmear = position.smear;
         const auto halfWindow = std::min(512, source.length / 4);
         const auto cycle = source.length - halfWindow;
         scan += speed;
@@ -211,7 +283,16 @@ public:
         auto reader = transport;
         const auto secondsPerStep = 15.0 / bpm;
         if (c.follow != 0) reader = follow(c, beat, position, speed, bend, secondsPerStep);
-        else { lastMode = 0; routedTail = false; }
+        else
+        {
+            lastMode = 0;
+            routedTail = false;
+            shownLayer = 0;
+            shownRead = phaseOf(head / source.length);
+            shownBase = phaseOf((head - cycle * bend) / source.length);
+            shownSlice = std::min(15, static_cast<int>(shownRead * 16));
+            shownOverlap = 0;
+        }
         if (blend != lastBlend)
         {
             lastBlend = blend;
@@ -231,18 +312,31 @@ public:
             layers[spare].samples[static_cast<size_t>(recorded++)] = printed;
             if (recorded == printLength) finishPrint();
         }
-        return {std::tanh(result.l), std::tanh(result.r)};
+        lastWet = {std::tanh(result.l), std::tanh(result.r)};
+        return input * (1 - runMix) + lastWet * runMix;
     }
 
     Move shownPad;
+    float shownRead = 0.5f, shownBase = 0.5f, shownBend = 0, shownSpeed = 0;
+    float shownBlend = 0.5f, shownSmear = 0, shownOverlap = 0;
+    unsigned freezeEvent = 0, tailEvent = 0;
     int shownLayer = 0, shownSlice = 0;
     bool frozen = false, printing = false;
     int count = 0, loopLength = 0;
     float follower() const { return std::min(1.0f, envelope * 5); }
     float tailColour() const { return diffusion.colour(); }
+    bool tailHasSignal() const { return diffusion.hasSignal(); }
+    bool hasSpectrum() const { return spectral.isReady(); }
+    const std::array<float, 24>& spectrumBins() const noexcept { return spectral.displayBins(); }
     bool routedTail = false;
 
 private:
+    static float phaseOf(double turns) noexcept
+    {
+        const auto phase = static_cast<float>(turns - std::floor(turns));
+        return std::min(phase, 0.99999994f);
+    }
+
     static size_t wrap(int index, size_t size)
     {
         auto n = static_cast<int>(size);
@@ -264,6 +358,7 @@ private:
             spare = older;
         }
         printing = false;
+        if (freezeBuffer == spare) freezeBuffer = -1;
         lastMode = -1;
     }
 
@@ -271,6 +366,10 @@ private:
     {
         scan = 0;
         smoothedX = x;
+        shownRead = shownBase = x;
+        shownLayer = 0;
+        shownSlice = std::min(15, static_cast<int>(x * 16));
+        shownBend = shownOverlap = 0;
         lastMode = -1;
         sourceGain = spectralGain = 0;
     }
@@ -335,6 +434,7 @@ private:
             }
             if (c.follow == 2 && lastMode == 2 && chosen == shownLayer * 16 + shownSlice)
                 chosen = (chosen / 16) * 16 + (chosen + 1) % 16;
+            if (routedTail && chosen / 16 != sequence / 16) ++tailEvent;
             shownLayer = chosen / 16;
             shownSlice = chosen % 16;
             tailLayer = lastMode == c.follow ? lastLayer : -1;
@@ -348,7 +448,9 @@ private:
             const auto base = c.seam / 1000.0;
             const auto overlap = base + (std::max(base, secondsPerStep * 0.9) - base) * position.smear;
             // A new step always starts within the current step, even at very fast host tempos.
-            seamTotal = seamRemaining = static_cast<int>(std::round(std::min(overlap, secondsPerStep * 0.95) * rate));
+            const auto limitedOverlap = std::min(overlap, secondsPerStep * 0.95);
+            seamTotal = seamRemaining = static_cast<int>(std::round(limitedOverlap * rate));
+            shownOverlap = static_cast<float>(limitedOverlap / secondsPerStep);
             lastStep = step;
             lastMode = c.follow;
         }
@@ -359,7 +461,11 @@ private:
         previousPhase = phase;
         auto& layer = layers[static_cast<size_t>(lastLayer)];
         const auto offset = (smoothedX - 0.5f) * 4.0f;
-        const auto readPosition = (shownSlice + sliceHead + offset + bend * 5.0f) * layer.length / 16.0;
+        const auto unwarped = (shownSlice + sliceHead + offset) / 16.0;
+        const auto warped = unwarped + bend * 5.0 / 16.0;
+        const auto readPosition = warped * layer.length;
+        shownBase = phaseOf(unwarped);
+        shownRead = phaseOf(warped);
         // A stopped reader rests instead of holding a constant sample at the output.
         lastReadGain = std::min(1.0f, std::abs(y - 0.5f) * 48.0f);
         auto value = layer.read(readPosition) * lastReadGain;
@@ -392,7 +498,10 @@ private:
     Spectral spectral;
     Diffusion diffusion;
     Move previousPad, previousInput, previousPosition;
-    Stereo seamAnchor, lastFollow;
+    Stereo seamAnchor, lastFollow, lastWet;
+    float runMix = 1;
+    bool wasRunning = true;
+    int freezeBuffer = -1;
     double rate = 48000, scan = 0, lastPosition = 0, lastDelta = 1, tailPosition = 0, tailDelta = 1;
     double sliceHead = 0, previousPhase = 0;
     int64_t lastStep = 0;

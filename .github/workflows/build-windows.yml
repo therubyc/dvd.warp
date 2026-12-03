@@ -2,15 +2,12 @@ name: Build dvd.warp
 
 on:
   workflow_dispatch:
-  push:
-    branches: [codex/warp-deck-check]
 
 permissions:
   contents: read
 
 jobs:
   windows:
-    if: github.event_name == 'workflow_dispatch'
     name: Windows x64
     runs-on: windows-2022
 
@@ -66,6 +63,9 @@ jobs:
           - platform: macOS Universal
             runner: macos-15
             package: dvd-warp-macos-universal.zip
+          - platform: Linux x64
+            runner: ubuntu-24.04
+            package: dvd-warp-linux-x64.tar.gz
     runs-on: ${{ matrix.runner }}
 
     steps:
@@ -98,7 +98,7 @@ jobs:
             -DWARP_BUILD_TEST=ON "${platform_args[@]}"
 
       - name: Build VST3 and Standalone
-        run: cmake --build build --parallel 3
+        run: cmake --build build --parallel 2
 
       - name: Run smoke test
         shell: bash

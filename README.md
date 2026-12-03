@@ -4,6 +4,10 @@ Stereo audio effect for Windows (VST3 and Standalone). The DVD has a source and 
 
 Extract the ZIP before opening the app. For DAW use, copy the complete **dvd.warp.vst3** bundle into a VST3 folder scanned by your host.
 
+## Download for Windows x64
+
+[Download dvd-warp-0.3.1-win-x64.zip](https://github.com/therubyc/dvd.warp/blob/downloads/dvd-warp-0.3.1-win-x64.zip) using **Download raw file** on GitHub. The ZIP contains the VST3 bundle and the Standalone app.
+
 ## The window
 
 - **Signal** puts the source, parallel reader and spectrum paths, monitor, and print in reading order.

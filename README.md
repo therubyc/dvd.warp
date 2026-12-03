@@ -1,0 +1,61 @@
+# dvd.warp · Prototype 0.3.1
+
+Stereo audio effect for Windows (VST3 and Standalone). The DVD has a source and three printed generations. A moving reader and a frozen spectrum share the source. The spectrum's amplitude can warp the reader position. The Follow mode plays sixteenths across generations.
+
+Extract the ZIP before opening the app. For DAW use, copy the complete **dvd.warp.vst3** bundle into a VST3 folder scanned by your host.
+
+## The window
+
+- **Signal** puts the source, parallel reader and spectrum paths, monitor, and print in reading order.
+- **Reader** puts the live XY crosshair above Live Rate, Smear and the Keep motion controls. Patch/Morph and Follow each have their own window next to the pad.
+- **Generations** groups the print tap with the four 16-step rows. A red frame marks the Freeze source and a solid red cell marks the current Follow step. A TAIL label marks a step routed by the tail.
+
+## First session
+
+1. Open the Standalone app and click **DEMO**. Turn down the monitor level if needed. In a DAW you can also insert the VST3 on an audio track, play a short source, then click **CAPTURE** to retain up to four beats of incoming sound.
+2. Drag the pad. X moves the reader through its current source. Y sets signed tape speed. The middle comes to a stop. **FREEZE** captures three frequency bands from nearby points on the red-framed row, centred around X. Click a source or print row to select it for the next freeze.
+3. Move **MORPH AMOUNT** with PATCH and SPECTRUM > POSITION selected while playing. This is the crossfader for coupling the spectrum to the reader. **READER / SPECTRUM** controls how much of each you hear.
+4. Perform a motion and press **KEEP**. The most recent one, two or four four-beat bars are buffered continuously. Touch the pad to take over, then leave it still for the loop to return. Press **KEEP** again to stop the loop. The buffer runs with the transport stopped, too.
+5. Under **PRINT SOURCE**, pick **Spectrum** and click **PRINT**. The next four beats are recorded. Repeat with **Reader** or **Mix** to create a different layer. A second press finishes early once at least 1,024 samples have been recorded. On the fourth print the oldest print is replaced.
+6. Set **FOLLOW** to **Walk** or **Skip**. Walk advances across the 16 cells while rotating between available layers. Skip chooses a different layer/cell pair on every sixteenth. Enable **ALIGNED** in Skip to keep the sixteenth from the source grid and change the layer. The grid shows where the sequencer sent the reader. Raise **SLICE CROSSFADE** to overlap the old read head with the next one.
+7. Print the result again with **Mix** and play the new generation back through Follow. **LIVE** resumes input capture.
+
+In Follow, pad X offsets the reader by up to two cells either way. Y changes playback speed and pitch inside the slice and reverses below the centre. The next slice still starts on the host's sixteenth-note clock. **KEEP** replays these moves as well. **READER / SPECTRUM** stays active, so turn toward Reader to isolate the slice performance or toward Spectrum to hear the background texture.
+
+## Play the transitions
+
+- **Smear** extends the overlap between slices to up to 90% of a step (or the configured crossfade if it is longer, capped at 95%). It starts with a stereo echo at one and a half sixteenths and gradually opens a damped diffusion tail. Keep the slider down for the original tight cuts.
+- **Tail > next layer** measures the frequency balance of the tail before each step. Low-heavy tails favour the source and brighter tails favour newer prints. The **Interference** fader sets how often this choice overrides the normal pattern. The active cell carries a TAIL label when the patch selects the layer. With no audible tail or no prints, the normal selection runs.
+- **Tail Only** captures just the effects return when you press **Print**. Select a printed row and use **Freeze** to turn that generation into a new spectral source.
+- **Keep** captures XY, Smear and Interference as you play. Each of the two faders can temporarily take over its own recorded lane without interrupting XY.
+
+## Live Rate and Morph
+
+- **Live Rate** changes reader speed and pitch together by ±24 semitones, including in Walk and Skip. The Follow step clock stays at sixteenths. The pad still controls direction. At normal pad speed, +12 is twice as fast and −12 is half as fast. Double-click to return to 0.
+- **Morph** selects what the existing Interference fader controls. **Patch** controls the strength of the selected machine connection. **Blend** sweeps between Reader and Spectrum. **Smear** sweeps from dry steps to echo and diffusion. The last two modes take over from their dedicated knobs while selected.
+- **Keep** also remembers Live Rate and replays the Morph gesture through the current Morph mode. Switching the mode reuses the same gesture with a new destination.
+
+## Controller
+
+| MIDI | Control |
+|---|---|
+| CC 16 and 17 | Pad X and Y |
+| CC 18 | Morph for the selected mode |
+| CC 19 | Smear |
+| CC 20 | Live Rate (CC value 64 = 0 semitones) |
+| Notes 36–39 | Capture/Freeze, Keep, Print, Live |
+
+MIDI must reach the plugin. In a host, Time, Rate and Interference can also be mapped and automated as plugin parameters. Mouse gestures on the pad send host automation gestures. Raw MIDI gestures feed the internal motion buffer. In Standalone, choose the MIDI input in the audio/MIDI settings if needed.
+
+## Prototype limits
+
+- Parameters are saved with the host project. Captured audio, printed layers and motion history live in memory during the session.
+- The prototype has two selectable machine connections. Follow mode works across the source and actual printed buffers. Each is mapped over 16 cells, so a short capture or print plays stretched to the grid by resampling.
+- The motion recorder samples XY and both performance faders at roughly 100 Hz and uses the tempo at Keep to choose the history window. Motion playback retains its recorded speed. The Follow grid tracks the host's quarter-note timeline during playback and free-runs when stopped.
+- Spectral Freeze is a held spectral texture. Extreme stretch and a general-purpose patchbay are later engines.
+- Windows x64 binaries are supplied. The macOS build and Ableton host behaviour require a separate check.
+
+## Build from source
+
+Use CMake 3.22 or later with a working C++17 toolchain. Supply a JUCE 8 checkout with the JUCE_SOURCE_DIR cache variable, or allow CMake to fetch JUCE 8.0.12. Set WARP_BUILD_TEST to ON to build the included DSP smoke test.
+

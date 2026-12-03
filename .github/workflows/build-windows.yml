@@ -1,4 +1,4 @@
-name: Build dvd.warp (Windows)
+name: Build dvd.warp
 
 on:
   workflow_dispatch:
@@ -52,4 +52,96 @@ jobs:
         with:
           name: dvd-warp-win-x64
           path: build/package-windows/
+          if-no-files-found: error
+
+  unix:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS Universal
+            runner: macos-15
+            package: dvd-warp-macos-universal.zip
+          - platform: Linux x64
+            runner: ubuntu-24.04
+            package: dvd-warp-linux-x64.tar.gz
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build libasound2-dev libjack-jackd2-dev \
+            libfreetype-dev libfontconfig1-dev libgl1-mesa-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev xvfb xauth
+
+      - name: Configure CMake
+        shell: bash
+        run: |
+          platform_args=()
+          if [[ "$RUNNER_OS" == 'macOS' ]]; then
+            platform_args+=(
+              '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64'
+              '-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0'
+            )
+          fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DWARP_BUILD_TEST=ON "${platform_args[@]}"
+
+      - name: Build VST3 and Standalone
+        run: cmake --build build --parallel 2
+
+      - name: Run smoke test
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == 'Linux' ]]; then
+            xvfb-run -a ctest --test-dir build --output-on-failure --no-tests=error
+          else
+            ctest --test-dir build --output-on-failure --no-tests=error
+          fi
+
+      - name: Package macOS bundles
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          products=build/dvd_warp_artefacts/Release
+          plugin="$products/VST3/dvd.warp.vst3"
+          standalone="$products/Standalone/dvd.warp.app"
+          lipo -verify_arch arm64 x86_64 "$plugin/Contents/MacOS/dvd.warp"
+          lipo -verify_arch arm64 x86_64 "$standalone/Contents/MacOS/dvd.warp"
+
+          mkdir -p build/package
+          ditto "$plugin" build/package/dvd.warp.vst3
+          ditto "$standalone" build/package/dvd.warp.app
+          cp README.md build/package/
+          ditto -c -k --sequesterRsrc build/package build/dvd-warp-macos-universal.zip
+
+      - name: Package Linux files
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          products=build/dvd_warp_artefacts/Release
+          plugin="$products/VST3/dvd.warp.vst3"
+          standalone="$products/Standalone/dvd.warp"
+          test -f "$plugin/Contents/x86_64-linux/dvd.warp.so"
+          test -x "$standalone"
+
+          mkdir -p build/package
+          cp -a "$plugin" "$standalone" README.md build/package/
+          tar -czf build/dvd-warp-linux-x64.tar.gz -C build/package .
+
+      - name: Upload platform archive
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/${{ matrix.package }}
+          archive: false
           if-no-files-found: error

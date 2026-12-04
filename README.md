@@ -22,6 +22,10 @@ Each manual run builds all three platforms in parallel and runs a smoke test for
 
 Each archive contains the complete VST3 bundle, the Standalone app or executable, and this README. The macOS build is not notarized.
 
+## Deck and machine roadmap
+
+The current disc-stack interface is the main deck for a planned set of patchable machines. It shows which generation is playing, where audio is routed, and how one machine controls another. See the [deck and machine roadmap (German)](docs/maschinen.md) for what works today, the planned machines, and the next steps.
+
 ## The deck
 
 - Drag around the top disc to position the reader. With Walk or Skip enabled, drag left or right to offset the current step. The RATE row controls speed and direction, with a stop at its centre. PITCH trims the speed in semitones.

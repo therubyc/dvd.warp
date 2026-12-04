@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(dvd_warp VERSION 0.4.0 LANGUAGES C CXX)
+project(dvd_warp VERSION 0.5.0 LANGUAGES C CXX)
 
 set(JUCE_SOURCE_DIR "" CACHE PATH "Local JUCE checkout")
 if(JUCE_SOURCE_DIR)
@@ -24,7 +24,7 @@ juce_add_plugin(dvd_warp
     FORMATS VST3 Standalone
     PRODUCT_NAME "dvd.warp"
 )
-juce_add_binary_data(warp_art SOURCES art/discs.png)
+juce_add_binary_data(warp_art SOURCES art/discs.png art/fonts/Inter-Medium.ttf art/fonts/JetBrainsMono-Regular.ttf)
 target_sources(dvd_warp PRIVATE Plugin.cpp WarpEditor.h)
 target_compile_features(dvd_warp PRIVATE cxx_std_17)
 target_compile_definitions(dvd_warp PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)

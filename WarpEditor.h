@@ -1,155 +1,168 @@
 // Included by Plugin.cpp after Processor, inside the plugin's private namespace.
+// 0.5 editor: everything graphic is drawn pixel by pixel on a 640 x 410 grid and shown at x2
+// with nearest neighbour scaling. Text is drawn crisp at full resolution on top.
 namespace warpUI
 {
-const Colour desk{0xff0000aa}, deskDot{0xff3333cc}, rule{0xff5555ff}, soft{0xffaaaaff};
-const Colour facePaper{0xfff9f8ef}, fieldPaper{0xffe9e9df};
-const Colour ink{0xff12121a}, white{0xffffffff}, red{0xffaa0000}, window{0xffc0c0c0};
-const Colour well{0xffd0d0d0}, chip{0xffe6e6e6}, grey{0xff888888}, grid{0xffb4b4b4};
+constexpr int GW = 640, GH = 410;
 
-void text(Graphics& g, Colour colour, float height, const String& value, Rectangle<int> bounds,
-          Justification align = Justification::centredLeft, bool title = false)
+namespace pal
 {
-    g.setColour(colour);
-    g.setFont(FontOptions(Font::getDefaultMonospacedFontName(), height, title ? Font::bold : Font::plain));
-    g.drawText(value, bounds, align, true);
+constexpr uint32_t desk = 0xff0000aa, dot = 0xff3333cc, line = 0xff5555ff, soft = 0xffaaaaff,
+                   win = 0xffc0c0c0, ink = 0xff000000, red = 0xffaa0000, white = 0xffffffff,
+                   well = 0xffd0d0d0, chip = 0xffe6e6e6, face = 0xfff4f4f4, hub = 0xffe2e2e2,
+                   lg = 0xffb4b4b4, grey = 0xff888888, dg = 0xff555555, cyan = 0xff00aaaa,
+                   mag = 0xffaa00aa, green = 0xff00aa00, brown = 0xffaa5500;
 }
 
-void box(Graphics& g, Rectangle<int> area, Colour fill, Colour border = ink)
+struct Label
 {
-    g.setColour(fill);
-    g.fillRect(area);
-    g.setColour(border);
-    g.drawRect(area, 1);
-}
-
-class Look final : public LookAndFeel_V4
-{
-public:
-    Look()
-    {
-        setColour(PopupMenu::backgroundColourId, window);
-        setColour(PopupMenu::textColourId, ink);
-        setColour(PopupMenu::headerTextColourId, ink);
-        setColour(PopupMenu::highlightedBackgroundColourId, red);
-        setColour(PopupMenu::highlightedTextColourId, white);
-        setColour(Label::textColourId, ink);
-    }
-
-    Font getComboBoxFont(ComboBox&) override { return mono(); }
-    Font getPopupMenuFont() override { return mono(); }
-
-    void drawButtonBackground(Graphics& g, Button& button, const Colour&, bool over, bool down) override
-    {
-        auto b = button.getLocalBounds();
-        const bool active = button.getToggleState() || down;
-        box(g, b, active ? red : (over ? white : fieldPaper), over || button.hasKeyboardFocus(true) ? red : ink);
-    }
-
-    void drawButtonText(Graphics& g, TextButton& button, bool, bool down) override
-    {
-        auto colour = button.isEnabled() ? (button.getToggleState() || down ? white : ink) : grey;
-        text(g, colour, 12, button.getButtonText(), button.getLocalBounds().reduced(3, 0),
-             Justification::centred);
-    }
-
-    void drawComboBox(Graphics& g, int w, int h, bool down, int, int, int, int, ComboBox& boxControl) override
-    {
-        box(g, {0, 0, w, h}, boxControl.isEnabled() ? chip : well,
-            down || boxControl.hasKeyboardFocus(true) ? red : ink);
-        const auto colour = boxControl.isEnabled() ? ink : grey;
-        for (int i = 0; i < 4; ++i)
-        {
-            g.setColour(colour);
-            g.fillRect(w - 17 + i, h / 2 - 2 + i, 7 - 2 * i, 1);
-        }
-    }
-
-
-
-private:
-    static Font mono() { return Font(FontOptions("JetBrains Mono", 12.0f, Font::plain).withFallbacks({"Consolas"})); }
+    String text;
+    float x, y, size;
+    uint32_t colour;
+    bool inter;
+    int align; // 0 left, 1 centre, 2 right
 };
 
-
-float parameter(const Processor& p, const char* id)
+class Canvas
 {
-    return p.state.getRawParameterValue(id)->load();
-}
+public:
+    void clear() { std::fill(buf.begin(), buf.end(), pal::desk); labels.clear(); }
 
-void stroke(Graphics& g, Point<float> start, Point<float> end, Colour colour, float width = 2)
-{
-    g.setColour(colour);
-    g.drawLine(start.x, start.y, end.x, end.y, width);
-}
-
-void wire(Graphics& g, std::initializer_list<Point<float>> corners, Colour colour, bool dotted)
-{
-    auto start = corners.begin();
-    for (auto end = start + 1; end != corners.end(); start = end++)
+    void p(float x, float y, uint32_t c)
     {
-        if (!dotted) { stroke(g, *start, *end, colour); continue; }
-        const float distance = start->getDistanceFrom(*end);
-        for (auto offset = 0.0f; offset < distance; offset += 10)
+        const auto xi = static_cast<int>(std::floor(x)), yi = static_cast<int>(std::floor(y));
+        if (xi >= 0 && yi >= 0 && xi < GW && yi < GH) buf[static_cast<size_t>(yi * GW + xi)] = c;
+    }
+    static float bay(int x, int y)
+    {
+        static constexpr int b[16] {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+        return (static_cast<float>(b[(y & 3) * 4 + (x & 3)]) + 0.5f) / 16.0f;
+    }
+    void sh(float x, float y, float level, uint32_t c)
+    {
+        const auto xi = static_cast<int>(std::floor(x)), yi = static_cast<int>(std::floor(y));
+        if (level > bay(xi, yi)) p(x, y, c);
+    }
+    void rect(int x, int y, int w, int h, uint32_t c)
+    {
+        for (int j = y; j < y + h; ++j)
+            for (int i = x; i < x + w; ++i) p(static_cast<float>(i), static_cast<float>(j), c);
+    }
+    void srect(int x, int y, int w, int h, float level, uint32_t c)
+    {
+        for (int j = y; j < y + h; ++j)
+            for (int i = x; i < x + w; ++i) sh(static_cast<float>(i), static_cast<float>(j), level, c);
+    }
+    void frame(int x, int y, int w, int h, uint32_t c)
+    {
+        for (int i = x; i < x + w; ++i) { px(i, y, c); px(i, y + h - 1, c); }
+        for (int j = y; j < y + h; ++j) { px(x, j, c); px(x + w - 1, j, c); }
+    }
+    void line(float fx0, float fy0, float fx1, float fy1, uint32_t c, int dash = 0)
+    {
+        int x0 = static_cast<int>(fx0), y0 = static_cast<int>(fy0);
+        const int x1 = static_cast<int>(fx1), y1 = static_cast<int>(fy1);
+        const int dx = std::abs(x1 - x0), dy = -std::abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+        int e = dx + dy, n = 0;
+        for (int guard = 0; guard < 4096; ++guard)
         {
-            const auto delta = *end - *start;
-            stroke(g, *start + delta * (offset / distance),
-                   *start + delta * (std::min(offset + 5, distance) / distance), colour);
+            if (dash == 0 || (n % (dash * 2)) < dash) px(x0, y0, c);
+            ++n;
+            if (x0 == x1 && y0 == y1) break;
+            const int e2 = 2 * e;
+            if (e2 >= dy) { e += dy; x0 += sx; }
+            if (e2 <= dx) { e += dx; y0 += sy; }
         }
     }
-}
+    void circ(int cx, int cy, int r, uint32_t c, bool fill)
+    {
+        for (int y = -r; y <= r; ++y)
+            for (int x = -r; x <= r; ++x)
+            {
+                const auto d = std::hypot(static_cast<float>(x), static_cast<float>(y));
+                if (fill ? d <= static_cast<float>(r) : (d <= static_cast<float>(r) && d > r - 1.2f))
+                    px(cx + x, cy + y, c);
+            }
+    }
+    void text(const String& s, float x, float y, float size, uint32_t c, bool inter = false, int align = 0)
+    {
+        // plain literals with "·" or ">" arrive byte-per-char; re-read them as UTF-8
+        std::string bytes;
+        bool narrow = true;
+        for (auto ch : s)
+        {
+            if (ch > 255) { narrow = false; break; }
+            bytes.push_back(static_cast<char>(ch));
+        }
+        narrow = narrow && CharPointer_UTF8::isValidString(bytes.data(), static_cast<int>(bytes.size()));
+        labels.push_back({narrow ? String::fromUTF8(bytes.data(), static_cast<int>(bytes.size())) : s,
+                          x, y, size, c, inter, align});
+    }
 
-void marker(Graphics& g, Point<float> at, float radius, Colour centre, Colour edge)
-{
-    const Rectangle<float> b{at.x - radius, at.y - radius, radius * 2, radius * 2};
-    g.setColour(centre);
-    g.fillRect(b);
-    g.setColour(edge);
-    g.drawRect(b, 1);
-}
+    void present(Graphics& g)
+    {
+        {
+            Image::BitmapData bd(image, Image::BitmapData::writeOnly);
+            for (int y = 0; y < GH; ++y)
+                for (int x = 0; x < GW; ++x)
+                {
+                    const auto c = buf[static_cast<size_t>(y * GW + x)];
+                    reinterpret_cast<PixelRGB*>(bd.getPixelPointer(x, y))
+                        ->setARGB(0xff, static_cast<uint8>(c >> 16), static_cast<uint8>(c >> 8), static_cast<uint8>(c));
+                }
+        }
+        g.setImageResamplingQuality(Graphics::lowResamplingQuality);
+        g.drawImage(image, 0, 0, GW * 2, GH * 2, 0, 0, GW, GH);
+        static const auto inter = Typeface::createSystemTypefaceFor(BinaryData::InterMedium_ttf,
+                                                                     BinaryData::InterMedium_ttfSize);
+        static const auto mono = Typeface::createSystemTypefaceFor(BinaryData::JetBrainsMonoRegular_ttf,
+                                                                    BinaryData::JetBrainsMonoRegular_ttfSize);
+        for (const auto& l : labels)
+        {
+            g.setFont(Font(FontOptions(l.inter ? inter : mono).withHeight(l.size * 1.21f)));
+            g.setColour(Colour(l.colour));
+            const auto just = l.align == 1 ? Justification::horizontallyCentred
+                            : l.align == 2 ? Justification::right : Justification::left;
+            g.drawSingleLineText(l.text, roundToInt(l.x * 2), roundToInt(l.y * 2), just);
+        }
+    }
 
-Point<float> onRing(Point<float> centre, float rx, float ry, float phase)
-{
-    const float angle = (phase - 0.25f) * tau;
-    return centre + Point<float>{rx * std::cos(angle), ry * std::sin(angle)};
-}
-
-void arc(Graphics& g, Point<float> centre, float rx, float ry, float begin, float end, Colour colour)
-{
-    Path path;
-    path.startNewSubPath(onRing(centre, rx, ry, begin));
-    for (int i = 1; i <= 32; ++i)
-        path.lineTo(onRing(centre, rx, ry, begin + (end - begin) * i / 32.0f));
-    g.setColour(colour);
-    g.strokePath(path, PathStrokeType(2));
-}
+private:
+    void px(int x, int y, uint32_t c)
+    {
+        if (x >= 0 && y >= 0 && x < GW && y < GH) buf[static_cast<size_t>(y * GW + x)] = c;
+    }
+    std::vector<uint32_t> buf = std::vector<uint32_t>(static_cast<size_t>(GW * GH), pal::desk);
+    std::vector<Label> labels;
+    Image image {Image::RGB, GW, GH, true};
+};
 
 class ParamGesture
 {
 public:
     explicit ParamGesture(Processor& owner) : p(owner) {}
     ~ParamGesture() { end(); }
-
     void begin(const char* id, unsigned midiMask = 0)
     {
         end();
         value = p.state.getParameter(id);
         mask = midiMask;
-        value->beginChangeGesture();
+        if (value != nullptr) value->beginChangeGesture();
         releaseMidi();
     }
-
     void set(float normalized)
     {
         if (value == nullptr) return;
         value->setValueNotifyingHost(jlimit(0.0f, 1.0f, normalized));
         releaseMidi();
     }
-
+    float get() const { return value != nullptr ? value->getValue() : 0.0f; }
     void end()
     {
         if (value != nullptr) value->endChangeGesture();
         value = nullptr;
     }
+    bool active() const { return value != nullptr; }
 
 private:
     void releaseMidi() const { if (mask != 0) p.releaseMidi.fetch_or(mask); }
@@ -158,1044 +171,1073 @@ private:
     unsigned mask = 0;
 };
 
-class StackView final : public Component, public SettableTooltipClient
+struct MachineInfo
+{
+    const char* name;
+    const char* lane;
+    const char* base;
+    const char* depth;
+    unsigned midi;
+    uint32_t colour;
+    const char* help;
+};
+
+const std::array<MachineInfo, 7> machines {{
+    {"POSITION", "POS", "x", "dPos", 1, pal::ink, "POSITION: where the reader sits on the disc. the strip shows the read point"},
+    {"RATE", "RATE", "y", "dRate", 2, pal::ink, "RATE: how fast the track runs under the reader. left of centre runs backwards"},
+    {"PITCH", "PITCH", "rateShift", "dPitch", 16, pal::ink, "PITCH: grey wave = original, red wave = transposed. long ticks are octaves"},
+    {"SPLICE", "SPLC", "seam", "dSplice", 0, pal::ink, "SPLICE: two slices overlap. the red cross is the fade between them"},
+    {"FREEZE", "FRZ", "link", "dFreeze", 4, pal::cyan, "FREEZE: how strongly the patch acts. spectrum bends the reader, or the tail picks the next layer"},
+    {"BLEND", "BLND", "blend", "dBlend", 0, pal::brown, "BLEND: reader against frozen spectrum. dithered = reader, red = spectrum"},
+    {"SMEAR", "SMR", "smear", "dSmear", 8, pal::mag, "SMEAR: each cut leaves echoes that drift away and dissolve"},
+}};
+
+enum Id
+{
+    none = 0, follow0 = 1, alignB = 4, captureB, demoB, liveB, playB, freezeB, printB, printSrc, patchB,
+    discArea, tag0, solo1 = tag0 + 4, tile0 = solo1 + 3, lane0 = tile0 + 7, laser = lane0 + 7, pad, keepB,
+    mem0, stopB = mem0 + 3, readerObj, freezeObj, blendObj, smearObj, outObj
+};
+
+struct Region
+{
+    int x, y, w, h, id;
+    String help;
+};
+} // namespace warpUI
+
+class Editor final : public AudioProcessorEditor, private Timer
 {
 public:
-    explicit StackView(Processor& owner) : p(owner), gesture(owner)
+    explicit Editor(Processor& owner) : AudioProcessorEditor(owner), p(owner), gesture(owner)
     {
-        setTooltip("drag the disc to move the reader; select a disc at its left edge or solo a print with S");
+        setSize(warpUI::GW * 2, warpUI::GH * 2);
+        setWantsKeyboardFocus(false);
+        p.monitorOpen.store(true);
+        startTimerHz(30);
     }
-
-    void tick()
+    ~Editor() override
     {
-        const auto freeze = p.freezeEvent.load();
-        const auto tail = p.tailEvent.load();
-        freezeFlash = freeze != lastFreeze ? 8 : std::max(0, freezeFlash - 1);
-        tailFlash = tail != lastTail ? 8 : std::max(0, tailFlash - 1);
-        lastFreeze = freeze;
-        lastTail = tail;
-        repaint();
+        stopTimer();
+        p.monitorOpen.store(false);
     }
 
     void paint(Graphics& g) override
     {
+        regions.clear();
+        cv.clear();
+        drawDesk();
+        drawTopBar();
+        drawDeck();
+        drawMachines();
+        drawMorph();
+        drawStatus();
+        cv.present(g);
+    }
+
+    void mouseMove(const MouseEvent& e) override
+    {
+        const auto* r = hit(e.position);
+        hover = r != nullptr ? r->id : 0;
+        const bool lane = hover >= warpUI::lane0 && hover < warpUI::lane0 + 7;
+        const bool tile = hover >= warpUI::tile0 && hover < warpUI::tile0 + 7;
+        setMouseCursor(hover == warpUI::laser ? MouseCursor::LeftRightResizeCursor
+                       : lane ? MouseCursor::UpDownResizeCursor
+                       : hover == warpUI::pad ? MouseCursor::CrosshairCursor
+                       : tile ? MouseCursor::UpDownLeftRightResizeCursor
+                       : hover != 0 ? MouseCursor::PointingHandCursor : MouseCursor::NormalCursor);
+    }
+    void mouseExit(const MouseEvent&) override { hover = 0; }
+
+    void mouseDown(const MouseEvent& e) override
+    {
+        using namespace warpUI;
+        const auto* r = hit(e.position);
+        if (r == nullptr) return;
+        const int id = r->id;
+        const auto q = grid(e.position);
+        dragId = 0;
         const auto flags = p.flags.load();
         const bool captured = (flags & 1) != 0;
         const int prints = captured ? flags >> 3 : 0;
-        const bool running = p.playing.load();
-        const bool hasSpectrum = captured && p.frozenSpectrum.load();
-        const bool tailPatch = parameter(p, "patch") > 0;
-        const bool patchActive = parameter(p, "morph") < 0.5f;
-        const int selected = std::clamp(p.freezeLayer.load(), 0, prints);
-        const int active = std::clamp(p.shownLayer.load(), 0, prints);
-        const auto centre = discCentre(active);
-        const auto base = onRing(centre, 218, 62, p.basePosition.load());
-        const auto read = onRing(centre, 218, 62, p.readPosition.load());
-        const Point<float> blend{768, 427}, tail{950, 480};
-        const auto solidPort = [&g](Point<float> pt) { marker(g, pt, 4, facePaper, ink); };
-
-        for (int row = 3; row >= 0; --row)
+        if (id >= follow0 && id < follow0 + 3) setChoice("follow", id - follow0);
+        else if (id == alignB && roundToInt(param("follow")) == 2) setChoice("align", param("align") > 0.5f ? 0 : 1);
+        else if (id == captureB && !captured) p.commands.fetch_or(capture);
+        else if (id == demoB) p.commands.fetch_or(demo);
+        else if (id == liveB) p.commands.fetch_or(live);
+        else if (id == playB)
         {
-            const bool available = row == 0 || row <= prints;
-            drawDisc(g, row, available);
-            const auto c = discCentre(row);
-            const auto y = roundToInt(c.y + 44);
-            const auto colour = available ? ink : grey;
-            wire(g, {{38, static_cast<float>(y)}, {138, static_cast<float>(y)}, {156, y - 10.0f}}, colour, false);
-            text(g, selected == row && captured ? red : colour, 12,
-                 row == 0 ? String("SOURCE") : "PRINT " + String(row), {38, y - 20, 67, 19});
-            const Point<float> port{619, c.y + 8};
-            wire(g, {{591, c.y + 8}, port, {619, 479}}, grey, true);
-            solidPort(port);
-            text(g, grey, 9, String(row).paddedLeft('0', 2), {629, roundToInt(port.y) - 13, 30, 17});
+            if (p.hasTransport.load()) p.hostHold.store(!p.hostHold.load());
+            else p.localPlay.store(!p.localPlay.load());
         }
-
-        if (captured)
+        else if (id == freezeB || id == freezeObj) { if (captured) p.commands.fetch_or(freeze); }
+        else if (id == printB) { if (captured) p.commands.fetch_or(print); }
+        else if (id == printSrc)
         {
-            const auto port = Point<float>{619, centre.y + 8};
-            wire(g, {port, {662, port.y}, {662, 402}, {700, 402}}, ink, false);
-            const auto colour = running ? red : grey;
-            if (parameter(p, "follow") > 0)
-            {
-                const auto slice = p.shownSlice.load();
-                arc(g, centre, 216, 63, (slice + 0.04f) / 16, (slice + 0.94f) / 16, colour);
-            }
-            stroke(g, base, read, colour);
-            marker(g, base, 4, facePaper, colour);
-            stroke(g, read, {port.x, read.y}, colour, 1);
-            marker(g, read, 5, colour, ink);
-            if ((flags & 4) != 0)
-            {
-                const auto pending = discCentre(std::min(3, prints + 1));
-                arc(g, pending, 221, 65, 0, p.printProgress.load(), red);
-                const auto tap = p.printTap.load();
-                const Point<float> from = tap == 1 ? Point<float>{786, 312}
-                    : tap == 2 ? port : tap == 3 ? tail : Point<float>{1142, 427};
-                wire(g, {from, {634, from.y}, {634, pending.y + 42}, {568, pending.y + 42}}, red, true);
-            }
+            // MIX > SPEC > READ > TAIL > MIX
+            const bool tail = param("printTail") > 0.5f;
+            const int src = roundToInt(param("print"));
+            if (tail) { setChoice("printTail", 0); setChoice("print", 0); }
+            else if (src < 2) setChoice("print", static_cast<float>(src + 1));
+            else setChoice("printTail", 1);
         }
-
-        wire(g, {{786, 392}, {786, 368}, {821, 368}, {821, 360}}, ink, false);
-        wire(g, {{813, 427}, {1227, 427}}, ink, false);
-        wire(g, {{861, 427}, {861, 480}, {1075, 480}, {1075, 427}}, ink, false);
-        wire(g, {{1142, 427}, {1142, 524}, {1073, 524}, {1073, 537}}, ink, false);
-        wire(g, {tail, {950, 507}, {619, 507}, {619, centre.y + 8}},
-             tailFlash > 0 ? red : grey, true);
-        if (!tailPatch && patchActive)
+        else if (id == patchB) setChoice("patch", param("patch") > 0.5f ? 0 : 1);
+        else if (id >= tag0 && id < tag0 + 4) { if (captured && id - tag0 <= prints) p.freezeLayer.store(id - tag0); }
+        else if (id >= solo1 && id < solo1 + 3)
         {
-            const auto signal = hasSpectrum || freezeFlash > 0 ? red : grey;
-            wire(g, {{618, 311}, {700, 311}, {700, 265}, {755, 265}}, signal, true);
-            wire(g, {{907, 231}, {940, 231}, {940, 267}, {966, 267}}, signal, true);
+            const int row = id - solo1 + 1;
+            p.soloLayer.store(p.soloLayer.load() == row ? 0 : row);
         }
-        wire(g, {{1222, 258}, {1233, 258}, {1233, 537}}, patchActive ? red : grey, true);
-        for (const float x : {861.0f, 1075.0f, 1142.0f, 1227.0f}) solidPort({x, 427});
-        text(g, ink, 11, "OUT", {1198, 390, 35, 18}, Justification::centredRight);
-        text(g, grey, 10, "TAIL > NEXT LAYER", {724, 505, 145, 17});
-
-        drawSpectrum(g, hasSpectrum, running);
-        if (!tailPatch && patchActive)
+        else if (id == keepB) { if ((flags & 2) == 0) p.commands.fetch_or(keep); }
+        else if (id == stopB) { if ((flags & 2) != 0) p.commands.fetch_or(keep); }
+        else if (id >= mem0 && id < mem0 + 3) setChoice("memory", static_cast<float>(id - mem0));
+        else if (id >= tile0 && id < tile0 + 7)
         {
-            marker(g, {755, 265}, 4, facePaper, red);
-            marker(g, {907, 231}, 4, facePaper, red);
+            const auto& m = machines[static_cast<size_t>(id - tile0)];
+            gesture.begin(m.base, m.midi);
+            dragId = id; dragStart = q; dragValue = gesture.get();
         }
-        Path gate;
-        gate.startNewSubPath(700, 391);
-        gate.lineTo(773, 397);
-        gate.lineTo(812, 414);
-        gate.lineTo(812, 442);
-        gate.lineTo(773, 456);
-        gate.lineTo(700, 459);
-        gate.closeSubPath();
-        g.setColour(facePaper);
-        g.fillPath(gate);
-        g.setColour(ink);
-        g.strokePath(gate, PathStrokeType(1.4f));
-        for (int i = 0; i < 7; ++i)
-            stroke(g, {705, 399.0f + i * 8}, {769, 412.0f + i * 4}, ink, 1);
-        marker(g, blend, 5, facePaper, red);
-        text(g, ink, 11, "BLEND " + String(roundToInt(p.shownBlend.load() * 100)) + "%", {715, 462, 117, 18});
-        drawTail(g);
-    }
-
-    void mouseDown(const MouseEvent& e) override
-    {
-        if (spectrumBounds().contains(e.getPosition()) && (p.flags.load() & 1) != 0)
+        else if (id >= lane0 && id < lane0 + 7)
         {
-            p.commands.fetch_or(freeze);
-            return;
+            gesture.begin(machines[static_cast<size_t>(id - lane0)].depth);
+            dragId = id; dragStart = q; dragValue = gesture.get();
         }
-        if (e.x < 138 && e.y >= 250 && e.y < 537)
+        else if (id == laser || id == pad)
         {
-            const int row = std::clamp(roundToInt((e.y - 270.0f) / 80.0f), 0, 3);
-            const auto stateFlags = p.flags.load();
-            if ((stateFlags & 1) != 0 && row <= stateFlags >> 3) p.freezeLayer.store(row);
-            repaint();
-            return;
+            dragId = id;
+            gesture.begin("morphX");
+            if (id == pad) yGesture.begin("morphY");
+            mouseDrag(e);
         }
-        if (e.x >= 143 && e.x <= 595 && e.y >= 162 && e.y < 537)
+        else if (id == discArea && captured)
         {
-            dragging = true;
+            dragId = id;
             gesture.begin("x", 1);
             mouseDrag(e);
         }
+        repaint();
     }
 
     void mouseDrag(const MouseEvent& e) override
     {
-        if (!dragging) return;
-        if (parameter(p, "follow") > 0)
-            gesture.set((e.position.x - 143) / 452);
-        else
+        using namespace warpUI;
+        const auto q = grid(e.position);
+        if (dragId >= tile0 && dragId < tile0 + 7)
+            gesture.set(dragValue + ((q.x - dragStart.x) - (q.y - dragStart.y)) / 2.0f / (84 * 1.2f));
+        else if (dragId >= lane0 && dragId < lane0 + 7)
+            gesture.set(dragValue + (dragStart.y - q.y) / 80.0f);
+        else if (dragId == laser) gesture.set((q.x - laneX) / (laneW - 1.0f));
+        else if (dragId == pad)
         {
-            const auto centre = discCentre(std::clamp(p.soloLayer.load(), 0, 3));
-            const auto dx = (e.position.x - centre.x) / 224;
-            const auto dy = (e.position.y - centre.y) / 69;
-            if (std::abs(dx) + std::abs(dy) < 0.025f) return;
-            const auto angle = std::atan2(dy, dx) / tau + 0.25f;
-            const auto phase = angle - std::floor(angle);
-            gesture.set(phase);
-            p.manualPosition.store(phase);
+            gesture.set((q.x - padX) / (padW - 1.0f));
+            yGesture.set((padY + padH - 1 - q.y) / (padH - 1.0f));
         }
-        repaint();
-    }
-
-    void mouseUp(const MouseEvent&) override { dragging = false; gesture.end(); }
-
-private:
-    static Point<float> discCentre(int row) { return {369, 231.0f + 80.0f * row}; }
-    static Rectangle<int> spectrumBounds() { return {755, 214, 152, 100}; }
-
-    void drawDisc(Graphics& g, int row, bool available)
-    {
-        const auto centre = discCentre(row);
-        const auto sprite = available ? (row == 3 ? 2 : row) : 3;
-        const int y = roundToInt(centre.y) - 69;
-        const int height = std::min(154, getHeight() - y);
-        if (height <= 0) return;
-        g.setImageResamplingQuality(Graphics::lowResamplingQuality);
-        g.drawImage(discs, 143, y, 452, height, 0, sprite * 154, 452, height);
-        if (!available || row == 0) return;
-        for (int sector = 0; sector < 16; ++sector)
+        else if (dragId == discArea)
         {
-            const auto bend = p.discBends[static_cast<size_t>(row - 1)][static_cast<size_t>(sector)].load();
-            if (std::abs(bend) < 0.0007f) continue;
-            const auto phase = sector / 16.0f;
-            arc(g, centre, 198, 60, phase, phase + std::clamp(bend, -0.035f, 0.035f), grey);
-        }
-    }
-
-    Image discs = ImageCache::getFromMemory(BinaryData::discs_png, BinaryData::discs_pngSize);
-
-    void drawSpectrum(Graphics& g, bool ready, bool running)
-    {
-        const auto frame = spectrumBounds();
-        const auto screen = frame.reduced(7);
-        box(g, frame, chip);
-        g.setColour(ink);
-        g.fillRect(screen);
-        for (int y = screen.getY() + 13; y < screen.getBottom(); y += 14)
-            stroke(g, {static_cast<float>(screen.getX()), static_cast<float>(y)},
-                      {static_cast<float>(screen.getRight()), static_cast<float>(y)}, grey.withAlpha(0.35f), 1);
-        for (int x = screen.getX() + 10; x < screen.getRight(); x += 13)
-            stroke(g, {static_cast<float>(x), static_cast<float>(screen.getY())},
-                      {static_cast<float>(x), static_cast<float>(screen.getBottom())}, grey.withAlpha(0.25f), 1);
-        Path envelope;
-        for (int i = 0; i < 24; ++i)
-        {
-            const auto x = screen.getX() + 3 + i * (screen.getWidth() - 6) / 24.0f;
-            const auto bottom = screen.getBottom() - 4.0f;
-            const auto bin = ready ? jlimit(0.0f, 1.0f, p.spectrumBins[static_cast<size_t>(i)].load()) : 0.0f;
-            const auto y = bottom - bin * (screen.getHeight() - 12);
-            for (int pixel = roundToInt(bottom); pixel >= roundToInt(y); pixel -= 3)
-            {
-                g.setColour(chip);
-                g.fillRect(roundToInt(x), pixel, 2, 1);
-            }
-            if (i == 0) envelope.startNewSubPath(x, y);
-            else { envelope.lineTo(x, envelope.getCurrentPosition().y); envelope.lineTo(x, y); }
-        }
-        if (ready)
-        {
-            g.setColour((running || freezeFlash > 0) ? Colour{0xffed332e} : grey);
-            g.strokePath(envelope, PathStrokeType(1.4f));
-        }
-        const int origin = p.freezeOrigin.load();
-        text(g, ready ? ink : grey, 11, ready ? (origin < 0 ? String("HELD")
-             : origin == 0 ? String("FROM SOURCE") : "FROM P" + String(origin)) : String("NO SPECTRUM"),
-             {853, 326, 102, 32});
-        text(g, ink, 11, "FREEZE", {755, 180, 152, 24}, Justification::centred);
-    }
-
-    void drawTail(Graphics& g)
-    {
-        const auto smear = p.shownSmear.load();
-        const auto colour = p.tailColour.load();
-        const bool active = p.playing.load() && p.tailSignal.load();
-        for (int i = 0; i < 9; ++i)
-        {
-            const auto radius = (17.0f - i * 1.15f) * (0.65f + smear * 0.65f);
-            const auto x = 876.0f + i * 18.0f;
-            g.setColour(active && i < roundToInt(9 * colour) ? red : ink);
-            g.drawEllipse(x - radius, 480 - radius * 1.35f, radius * 2, radius * 2.7f, 1.2f);
-        }
-        text(g, ink, 10, "SMEAR " + String(roundToInt(smear * 100)) + "%", {901, 513, 139, 16});
-    }
-
-    Processor& p;
-    ParamGesture gesture;
-    bool dragging = false;
-    unsigned lastFreeze = 0, lastTail = 0;
-    int freezeFlash = 0, tailFlash = 0;
-};
-
-enum class Diagram { bend, route, blend, smear, seam, transposition, position, speed };
-
-void drawDiagram(Graphics& g, Rectangle<int> area, Diagram diagram, float value, float effective)
-{
-    // Geometry is drawn in a shared 280 x 105 coordinate system.
-    Graphics::ScopedSaveState saved(g);
-    g.addTransform(AffineTransform::scale(area.getWidth() / 280.0f, area.getHeight() / 105.0f)
-                       .translated(static_cast<float>(area.getX()), static_cast<float>(area.getY())));
-    const Colour activeColour = red;
-    const auto live = jlimit(0.0f, 1.0f, effective);
-
-    switch (diagram)
-    {
-        case Diagram::position:
-        case Diagram::speed:
-        {
-            stroke(g, {21, 54}, {260, 54}, ink, 3);
-            for (int tick = 0; tick <= 8; ++tick)
-            {
-                const auto x = 21 + tick * (239.0f / 8);
-                stroke(g, {x, 43}, {x, 66}, grey, 2);
-            }
-            marker(g, {21 + value * 239, 54}, 8, white, ink);
-            marker(g, {21 + live * 239, 54}, 5, red, ink);
-            break;
-        }
-        case Diagram::bend:
-        {
-            const Point<float> c{140, 62};
-            arc(g, c, 107, 34, 0.79f, 1.21f, grid);
-            arc(g, c, 94, 26, 0.79f, 1.21f, ink);
-            const auto nominal = onRing(c, 107, 34, 1);
-            const auto actual = onRing(c, 107, 34, 1 + live * 0.22f);
-            const auto grip = onRing(c, 125, 43, 1 + value * 0.22f);
-            wire(g, {nominal, {nominal.x, 79}, {actual.x, 79}, actual}, grid, true);
-            marker(g, nominal, 5, white, ink);
-            marker(g, actual, 6, live > 0.001f ? activeColour : ink, ink);
-            stroke(g, grip, onRing(c, 84, 23, 1 + value * 0.22f), ink);
-            marker(g, grip, 7, white, activeColour);
-            break;
-        }
-        case Diagram::route:
-        {
-            for (int i = 0; i < 5; ++i)
-            {
-                const auto radius = 4.0f + i * 5;
-                g.setColour(i < roundToInt(live * 5) ? activeColour : grid);
-                g.drawEllipse(35 - radius, 52 - radius, radius * 2, radius * 2, 2);
-            }
-            wire(g, {{61, 52}, {179, 52}, {179, 30}, {207, 30}}, ink, true);
-            wire(g, {{179, 52}, {179, 74}, {207, 74}}, ink, true);
-            wire(g, {{179, 52}, {207, 52}}, ink, true);
-            const auto x = 70 + 97 * value;
-            marker(g, {x, 52}, 10, activeColour, ink);
-            for (int i = 0; i < 3; ++i)
-            {
-                g.setColour(chip);
-                g.fillEllipse(203, 23.0f + i * 22, 53, 14);
-                g.setColour(ink);
-                g.drawEllipse(203, 23.0f + i * 22, 53, 14, 1);
-            }
-            break;
-        }
-        case Diagram::blend:
-        {
-            const float edge = 235 - value * 190;
-            for (int x = 45; x <= 235; x += 4)
-            {
-                const float amplitude = x < edge ? 24 * std::sin(x * 0.17f) : 14 * std::cos(x * 0.79f);
-                stroke(g, {static_cast<float>(x), 49 - amplitude}, {static_cast<float>(x), 49 + amplitude},
-                       x < edge ? activeColour : ink, 2);
-            }
-            const auto liveEdge = 235 - live * 190;
-            stroke(g, {liveEdge, 27}, {liveEdge, 71}, grid, 2);
-            stroke(g, {edge, 17}, {edge, 83}, ink, 3);
-            marker(g, {edge, 83}, 7, activeColour, ink);
-            break;
-        }
-        case Diagram::smear:
-        case Diagram::seam:
-        {
-            const bool diffusion = diagram == Diagram::smear;
-            const auto length = 20 + value * 150;
-            const auto actual = 20 + live * 150;
-            stroke(g, {39, 78}, {241, 78}, grid);
-            stroke(g, {55, 78}, {55, 22}, ink, 3);
-            stroke(g, {55, 22}, {55 + length, 78}, ink);
-            stroke(g, {55 + length, 78}, {55 + length, 27}, grid);
-            stroke(g, {55, 78}, {55 + actual, 38}, activeColour);
-            marker(g, {55 + length, 78}, 7, white, activeColour);
-            if (diffusion)
-                for (int i = 1; i < 8; ++i)
-                {
-                    const auto x = 55 + i * actual / 7.0f;
-                    const auto height = (8 - i) * 4.0f;
-                    stroke(g, {x, 78}, {x, 78 - height}, activeColour);
-                }
-            break;
-        }
-        case Diagram::transposition:
-        {
-            const auto angle = 0.69f + value * 0.62f;
-            const Point<float> c{140, 73};
-            arc(g, c, 67, 55, 0.69f, 1.31f, grid);
-            for (int i = 0; i < 9; ++i)
-                stroke(g, onRing(c, 65, 53, 0.69f + 0.0775f * i),
-                          onRing(c, 72, 60, 0.69f + 0.0775f * i), ink);
-            stroke(g, c, onRing(c, 67, 55, angle), activeColour, 3);
-            marker(g, c, 6, white, ink);
-            break;
-        }
-    }
-}
-
-class DiagramControl final : public Component, public SettableTooltipClient
-{
-public:
-    DiagramControl(Processor& owner, const char* parameterId, const char* caption, Diagram kind,
-                   unsigned midiMask = 0)
-        : p(owner), gesture(owner), id(parameterId), label(caption), diagram(kind), mask(midiMask)
-    {
-        setTooltip("drag the drawing to adjust " + String(label).toLowerCase());
-        setMouseCursor(MouseCursor::LeftRightResizeCursor);
-    }
-
-    void paint(Graphics& g) override
-    {
-        const auto bounds = getLocalBounds();
-        if (diagram != Diagram::bend && (isMouseOver() || isMouseButtonDown()))
-            box(g, bounds, facePaper, red);
-        const auto morph = roundToInt(parameter(p, "morph"));
-        const bool tail = parameter(p, "patch") > 0;
-        auto kind = diagram;
-        String title(label);
-        auto amount = current();
-        auto effective = amount;
-        if (diagram == Diagram::bend)
-        {
-            if (morph == 1) { kind = Diagram::blend; title = "BLEND"; effective = p.shownBlend.load(); }
-            else if (morph == 2) { kind = Diagram::smear; title = "SMEAR"; effective = p.shownSmear.load(); }
-            else if (tail) { kind = Diagram::route; title = "TAIL > NEXT LAYER"; effective = p.tailColour.load(); }
-            else { kind = Diagram::bend; title = "SPECTRUM > POSITION"; effective = std::abs(p.readBend.load()) / 0.11f; }
-        }
-        else if (diagram == Diagram::blend) effective = p.shownBlend.load();
-        else if (diagram == Diagram::smear) effective = p.shownSmear.load();
-        else if (diagram == Diagram::seam && parameter(p, "follow") > 0) effective = p.sliceOverlap.load();
-
-        const bool reading = p.playing.load() && !isMouseButtonDown();
-        if (reading && diagram == Diagram::bend) amount = p.shownLink.load();
-        if (reading && diagram == Diagram::transposition) amount = (p.shownRate.load() + 24) / 48;
-        if (diagram == Diagram::position) effective = p.readPosition.load();
-        if (diagram == Diagram::speed) effective = 0.5f + p.readSpeed.load() / 4.0f;
-        const auto numeric = diagram == Diagram::position ? String(roundToInt((reading ? effective : amount) * 100)) + "%"
-                            : diagram == Diagram::speed ? String(reading ? p.readSpeed.load() : (amount - 0.5f) * 4, 2) + "x"
-                            : diagram == Diagram::transposition ? String(amount * 48 - 24, 1) + " ST"
-                            : (diagram == Diagram::seam ? String(parameter(p, id), 0) + " MS"
-                                                       : String(roundToInt(amount * 100)) + "%");
-        if (diagram == Diagram::bend)
-        {
-            const int bottom = getHeight() - 39;
-            Path bezel;
-            bezel.startNewSubPath(1, 1);
-            bezel.lineTo(getWidth() - 15.0f, 1);
-            bezel.lineTo(getWidth() - 1.0f, 15);
-            bezel.lineTo(getWidth() - 1.0f, bottom - 14.0f);
-            bezel.lineTo(getWidth() - 15.0f, static_cast<float>(bottom));
-            bezel.lineTo(1, static_cast<float>(bottom));
-            bezel.closeSubPath();
-            g.setColour(facePaper);
-            g.fillPath(bezel);
-            g.setColour(ink);
-            g.strokePath(bezel, PathStrokeType(1.4f));
-            g.setColour(grid);
-            for (int y = 13; y < bottom - 5; y += 12)
-                for (int x = 13; x < getWidth() - 11; x += 12)
-                    g.fillRect(x, y, 1, 1);
-            if (kind == Diagram::bend)
-            {
-                const auto x = 20 + 212 * jlimit(0.0f, 1.0f, amount);
-                const auto y = 111 - 90 * jlimit(0.0f, 1.0f, parameter(p, "y"));
-                wire(g, {{15, 69}, {245, 69}}, grey, true);
-                const Point<float> start{52, 87}, control{82, 77}, head{x, y};
-                stroke(g, start, control, red, 1);
-                stroke(g, control, head, red, 1);
-                marker(g, start, 4, facePaper, red);
-                marker(g, control, 4, facePaper, red);
-                marker(g, head, 6, red, ink);
-            }
-            else drawDiagram(g, {9, 8, getWidth() - 18, bottom - 14}, kind, amount, effective);
-            text(g, ink, 11, "X " + numeric + "  /  Y RATE " + String(p.readSpeed.load(), 2) + "x",
-                 {2, bottom + 2, getWidth() - 4, 17});
-            text(g, grey, 10, (p.flags.load() & 2) != 0 ? "TRACE / LOOP PLAYING" : "TRACE / LIVE",
-                 {2, bottom + 19, getWidth() - 4, 16});
-        }
-        else if (bounds.getHeight() < 30)
-        {
-            text(g, ink, 11, title, {0, 0, 91, getHeight()});
-            if (getWidth() > 200)
-            {
-                text(g, ink, 11, numeric, {94, 0, 75, getHeight()}, Justification::centredRight);
-                drawDiagram(g, {184, 3, getWidth() - 188, getHeight() - 6}, kind, amount, effective);
-            }
+            if (roundToInt(param("follow")) > 0) gesture.set((q.x - 20) / 180.0f);
             else
-                text(g, grey, 10, numeric, {getWidth() - 29, 0, 29, getHeight()}, Justification::centredRight);
+            {
+                const auto d = discs()[static_cast<size_t>(std::clamp(p.shownLayer.load(), 0, 3))];
+                const auto dx = (q.x - 110) / static_cast<float>(d.rx), dy = (q.y - d.cy) / static_cast<float>(d.ry);
+                if (std::abs(dx) + std::abs(dy) < 0.05f) return;
+                const auto angle = std::atan2(dy, dx) / tau + 0.25f;
+                const auto phase = angle - std::floor(angle);
+                gesture.set(phase);
+                p.manualPosition.store(phase);
+            }
         }
-        else
-        {
-            const auto compact = bounds.getHeight() < 60;
-            text(g, ink, compact ? 9 : 12, title, {7, 2, getWidth() - 45, 20});
-            text(g, ink, compact ? 9 : 11, numeric, {getWidth() - 43, 2, 36, 20}, Justification::centredRight);
-            drawDiagram(g, bounds.reduced(7, 0).withTrimmedTop(compact ? 19 : 26).withTrimmedBottom(4),
-                        kind, amount, effective);
-        }
-        if (!isEnabled())
-        {
-            g.setColour(white.withAlpha(0.55f));
-            g.fillRect(bounds.reduced(1));
-        }
-    }
-
-    void mouseDown(const MouseEvent& e) override
-    {
-        start = current();
-        dragStart = e.position;
-        gesture.begin(id, mask);
-    }
-    void mouseDrag(const MouseEvent& e) override
-    {
-        const auto delta = e.position - dragStart;
-        const auto divisor = e.mods.isShiftDown() ? 660.0f : 165.0f;
-        gesture.set(start + (delta.x - delta.y) / divisor);
         repaint();
     }
-    void mouseUp(const MouseEvent&) override { gesture.end(); }
-    void mouseDoubleClick(const MouseEvent&) override
+
+    void mouseUp(const MouseEvent&) override
     {
-        gesture.begin(id, mask);
-        gesture.set(p.state.getParameter(id)->getDefaultValue());
         gesture.end();
+        yGesture.end();
+        dragId = 0;
+    }
+
+    void mouseDoubleClick(const MouseEvent& e) override
+    {
+        using namespace warpUI;
+        const auto* r = hit(e.position);
+        if (r == nullptr) return;
+        const char* id = nullptr;
+        if (r->id >= tile0 && r->id < tile0 + 7) id = machines[static_cast<size_t>(r->id - tile0)].base;
+        if (r->id >= lane0 && r->id < lane0 + 7) id = machines[static_cast<size_t>(r->id - lane0)].depth;
+        if (id == nullptr) return;
+        if (auto* param = p.state.getParameter(id))
+        {
+            param->beginChangeGesture();
+            param->setValueNotifyingHost(param->getDefaultValue());
+            param->endChangeGesture();
+        }
     }
 
 private:
-    float current() const { return p.state.getParameter(id)->getValue(); }
-    Processor& p;
-    ParamGesture gesture;
-    const char* id;
-    const char* label;
-    Diagram diagram;
-    unsigned mask;
-    float start = 0;
-    Point<float> dragStart;
-};
-class SignalDisplay
-{
-public:
-    void tick(Processor& p)
+    using Canvas = warpUI::Canvas;
+    struct DiscPos { int cy, rx, ry; };
+    static std::array<DiscPos, 4> discs() { return {{{72, 88, 17}, {120, 76, 12}, {146, 76, 12}, {172, 76, 12}}}; }
+    static constexpr int laneX = 50, laneW = 372, padX = 432, padY = 319, padW = 96, padH = 68;
+
+    // ---------- helpers ----------
+    float param(const char* id) const { return p.state.getRawParameterValue(id)->load(); }
+    float norm(const char* id) const
+    {
+        auto* prm = p.state.getParameter(id);
+        return prm->convertTo0to1(param(id));
+    }
+    void setChoice(const char* id, float actual)
+    {
+        auto* prm = p.state.getParameter(id);
+        prm->beginChangeGesture();
+        prm->setValueNotifyingHost(prm->convertTo0to1(actual));
+        prm->endChangeGesture();
+    }
+    float baseOf(size_t i) const { return norm(warpUI::machines[i].base); }
+    float depthOf(size_t i) const { return param(warpUI::machines[i].depth); }
+    float eff(size_t i) const { return jlimit(0.0f, 1.0f, baseOf(i) + depthOf(i) * param("morphX")); }
+    String fmt(size_t i) const
+    {
+        const auto v = eff(i);
+        switch (i)
+        {
+            case 1: return String(p.readSpeed.load(), 2) + "x";
+            case 2: { const auto st = roundToInt((v - 0.5f) * 48); return (st > 0 ? "+" : "") + String(st) + " ST"; }
+            case 3: return String(roundToInt(v * 48)) + " MS";
+            default: return String(roundToInt(v * 100)) + "%";
+        }
+    }
+    static Point<float> grid(Point<float> screen) { return screen / 2.0f; }
+    const warpUI::Region* hit(Point<float> screen) const
+    {
+        const auto q = grid(screen);
+        for (auto it = regions.rbegin(); it != regions.rend(); ++it)
+            if (q.x >= it->x && q.y >= it->y && q.x < it->x + it->w && q.y < it->y + it->h) return &*it;
+        return nullptr;
+    }
+    void reg(int x, int y, int w, int h, int id, const String& help) { regions.push_back({x, y, w, h, id, help}); }
+    bool hovered(int id) const { return hover == id; }
+
+    // ---------- chrome ----------
+    void button(int x, int y, int w, const String& label, int style, int id, const String& help)
+    {
+        using namespace warpUI;
+        // style 0 grey, 1 on (red), 2 red action, 3 disabled
+        const int h = 11;
+        if (style != 3) cv.rect(x + 1, y + 1, w, h, pal::ink);
+        cv.rect(x, y, w, h, style == 1 || style == 2 ? pal::red : style == 3 ? pal::well : pal::win);
+        cv.frame(x, y, w, h, hovered(id) && style != 3 ? pal::red : pal::ink);
+        if (hovered(id) && style == 0) cv.rect(x + 1, y + 1, w - 2, h - 2, 0xffd8d8d8);
+        cv.text(label, x + w / 2.0f, y + 8.2f, 11, style == 1 || style == 2 ? pal::white : style == 3 ? pal::grey : pal::ink, false, 1);
+        if (id != 0) reg(x, y, w, h, id, help);
+    }
+    void bandChip(int x, int y, int w, const String& label, bool on, int id, const String& help)
+    {
+        using namespace warpUI;
+        cv.rect(x, y, w, 8, on ? pal::white : pal::red);
+        cv.frame(x, y, w, 8, hovered(id) && !on ? pal::chip : pal::white);
+        cv.text(label, x + w / 2.0f, y + 6.3f, 9, on ? pal::red : pal::white, false, 1);
+        if (id != 0) reg(x, y, w, 8, id, help);
+    }
+    void windowBox(int x, int y, int w, int h, const String& title, const String& sub)
+    {
+        using namespace warpUI;
+        cv.rect(x + 3, y + 3, w, h, pal::ink);
+        cv.rect(x, y, w, h, pal::win);
+        cv.frame(x, y, w, h, pal::ink);
+        cv.rect(x + 1, y + 1, w - 2, 10, pal::red);
+        cv.line(x + 1, y + 11, x + w - 2, y + 11, pal::ink);
+        cv.rect(x + 4, y + 3, 5, 5, pal::white);
+        cv.text(title, x + 12.0f, y + 8.6f, 12, pal::white, true);
+        if (sub.isNotEmpty()) cv.text(sub, x + 16.0f + title.length() * 6.6f, y + 8.4f, 10, pal::white);
+    }
+    void measuring(int x, int y, int w, int h)
+    {
+        using namespace warpUI;
+        cv.rect(x, y, w, h, pal::well);
+        for (int j = y; j < y + h; j += 16) for (int i = x; i < x + w; i += 2) cv.p(i, j, pal::lg);
+        for (int i = x; i < x + w; i += 16) for (int j = y; j < y + h; j += 2) cv.p(i, j, pal::lg);
+        for (int j = y + 16; j < y + h - 4; j += 32)
+            for (int i = x + 32; i < x + w - 4; i += 64)
+            {
+                cv.line(i - 3, j, i + 3, j, pal::red);
+                cv.line(i, j - 3, i, j + 3, pal::red);
+            }
+        cv.frame(x, y, w, h, pal::ink);
+    }
+    void drawDesk()
+    {
+        using namespace warpUI;
+        for (int y = 2; y < GH; y += 4)
+            for (int x = 2; x < GW; x += 4) cv.p(x, y, pal::dot);
+    }
+
+    // ---------- objects ----------
+    // kind 0 = pressed source, 1 = burned print, 2 = empty slot
+    void disc(int cx, int cy, int rx, int ry, float rot, float seed, bool active, uint32_t type, int kind,
+              float readPhase, float progress)
+    {
+        using namespace warpUI;
+        const auto frx = static_cast<float>(rx), fry = static_cast<float>(ry);
+        if (kind == 2)
+        {
+            for (int i = 0; i < 160; ++i)
+            {
+                const auto a = i / 160.0f * tau;
+                if ((i / 3) % 2 == 0) cv.p(cx + std::cos(a) * frx, cy + std::sin(a) * fry, pal::grey);
+            }
+            cv.line(cx - 3, cy, cx + 3, cy, pal::grey);
+            cv.line(cx, cy - 3, cx, cy + 3, pal::grey);
+            return;
+        }
+        const int th = kind == 0 ? 5 : 3;
+        for (int x = -rx; x <= rx; ++x)
+        {
+            const auto yb = cy + fry * std::sqrt(std::max(0.0f, 1 - (x / frx) * (x / frx)));
+            for (int k = 1; k <= th; ++k)
+            {
+                const auto X = static_cast<float>(cx + x), Y = std::round(yb) + k;
+                if (kind == 0) { if (k == th || (cx + x) % 7 == 0) cv.p(X, Y, pal::ink); else cv.sh(X, Y, 0.35f, pal::ink); }
+                else
+                {
+                    cv.sh(X, Y, 0.55f, pal::ink);
+                    if (k == 2 && ((cx + x + static_cast<int>(Y)) & 1)) cv.p(X, Y, type);
+                    if (k == 3) cv.p(X, Y, pal::ink);
+                }
+            }
+        }
+        for (int y = -ry; y <= ry; ++y)
+            for (int x = -rx; x <= rx; ++x)
+            {
+                const auto dx = x / frx, dy = y / fry, r = std::sqrt(dx * dx + dy * dy);
+                if (r > 1) continue;
+                const auto X = static_cast<float>(cx + x), Y = static_cast<float>(cy + y);
+                const auto screenAngle = std::atan2(dy, dx) / tau + 0.25f;
+                const auto phase = screenAngle - std::floor(screenAngle);
+                if (r > 0.94f)
+                {
+                    const bool burning = progress > 0 && phase < progress;
+                    cv.p(X, Y, active || burning ? pal::red : pal::ink);
+                    continue;
+                }
+                if (kind == 0 && r > 0.9f) { cv.p(X, Y, pal::white); continue; }
+                if (kind == 0 && r > 0.87f) { cv.p(X, Y, pal::ink); continue; }
+                if (r < 0.2f)
+                {
+                    if (r < 0.09f) cv.p(X, Y, pal::well);
+                    else if (r < 0.115f) cv.p(X, Y, pal::ink);
+                    else { cv.p(X, Y, pal::hub); cv.sh(X, Y, 0.12f, pal::grey); }
+                    continue;
+                }
+                const auto a = std::atan2(dy, dx) + rot;
+                float lv;
+                if (kind == 0) lv = (std::sin(r * 70) > 0.55f ? 0.75f : 0.06f) + (r > 0.48f && r < 0.52f ? 0.9f : 0.0f);
+                else lv = 0.22f + 0.18f * std::sin(a * 3 + seed) + 0.16f * std::sin(r * 34 + seed * 2)
+                          + 0.12f * std::sin(a * 7 - r * 9 + seed);
+                cv.p(X, Y, kind == 0 ? pal::white : pal::face);
+                if (active && r > 0.3f)
+                {
+                    auto d = std::abs(phase - readPhase);
+                    d = std::min(d, 1 - d);
+                    if (d < 0.025f) lv = 2;
+                }
+                if (lv >= 2) cv.p(X, Y, pal::red);
+                else cv.sh(X, Y, lv, pal::ink);
+            }
+    }
+
+    void station(int x, int y, int w, int h, const String& name)
+    {
+        using namespace warpUI;
+        cv.rect(x + 2, y + 2, w, h, pal::ink);
+        cv.rect(x, y, w, h, pal::white);
+        cv.frame(x, y, w, h, pal::ink);
+        cv.rect(x, y, w, 9, pal::ink);
+        cv.text(name, x + 4.0f, y + 6.8f, 9, pal::white);
+    }
+
+    void hann(int x, int y, int w, int h, float lv, uint32_t outline)
+    {
+        for (int k = 0; k < w; ++k)
+        {
+            const auto s = std::sin(MathConstants<float>::pi * k / static_cast<float>(w));
+            const auto e = s * s * h;
+            for (int j = 0; j < static_cast<int>(e); ++j) cv.sh(x + k, y - j, lv, warpUI::pal::ink);
+            cv.p(x + k, y - e, outline);
+        }
+    }
+
+    // small artwork inside a tile, v = effective value 0..1
+    void art(size_t i, int x, int y, int w, int h, float v)
+    {
+        using namespace warpUI;
+        const int mid = y + h / 2;
+        switch (i)
+        {
+            case 0:
+            {
+                for (int j = 0; j < 4; ++j)
+                    for (int k = x; k < x + w; ++k)
+                    {
+                        cv.sh(k, y + 6 + j * 5, 0.35f + 0.25f * std::sin(k * 0.4f + j * 2), pal::ink);
+                        cv.sh(k, y + 7 + j * 5, 0.2f, pal::ink);
+                    }
+                const int lx = x + 2 + static_cast<int>(v * (w - 4));
+                cv.line(lx, y, lx, y + h - 1, pal::red);
+                cv.rect(lx - 2, y, 5, 3, pal::red);
+                for (int j = 0; j < 4; ++j) cv.rect(lx - 1, y + 6 + j * 5, 3, 2, pal::red);
+                break;
+            }
+            case 1:
+            {
+                const int cx = x + w / 2, cy = mid, r = std::min(h / 2 - 2, 16);
+                const auto sp = p.readSpeed.load();
+                for (int yy = -r; yy <= r; ++yy)
+                    for (int xx = -r; xx <= r; ++xx)
+                    {
+                        const auto d = std::hypot(static_cast<float>(xx), static_cast<float>(yy)) / r;
+                        if (d > 1) continue;
+                        if (d > 0.9f) cv.p(cx + xx, cy + yy, pal::ink);
+                        else if (d < 0.25f) cv.p(cx + xx, cy + yy, d < 0.12f ? pal::white : pal::ink);
+                        else cv.sh(cx + xx, cy + yy, 0.2f + 0.2f * std::sin((std::atan2(static_cast<float>(yy), static_cast<float>(xx)) + spin) * 4), pal::ink);
+                    }
+                const auto span = std::min(std::abs(sp) / 2, 1.0f) * MathConstants<float>::pi * 1.6f;
+                const auto R = static_cast<float>(r + 4);
+                const float dir = sp < 0 ? -1.0f : 1.0f;
+                if (std::abs(sp) > 0.04f)
+                {
+                    float lastX = 0, lastY = 0;
+                    for (int k = 0; k <= 40; ++k)
+                    {
+                        const auto a = -MathConstants<float>::halfPi + dir * span * k / 40.0f;
+                        lastX = cx + std::cos(a) * R; lastY = cy + std::sin(a) * R * 0.95f;
+                        cv.p(lastX, lastY, pal::red); cv.p(lastX + 1, lastY, pal::red);
+                    }
+                    const auto a = -MathConstants<float>::halfPi + dir * span;
+                    const auto tx = -std::sin(a) * dir, ty = std::cos(a) * dir;
+                    for (int k = 0; k < 5; ++k)
+                    {
+                        cv.p(lastX - tx * k + ty * k * 0.7f, lastY - ty * k - tx * k * 0.7f, pal::red);
+                        cv.p(lastX - tx * k - ty * k * 0.7f, lastY - ty * k + tx * k * 0.7f, pal::red);
+                    }
+                }
+                else { cv.line(cx - r - 6, cy, cx - r - 2, cy, pal::red); cv.line(cx + r + 2, cy, cx + r + 6, cy, pal::red); }
+                break;
+            }
+            case 2:
+            {
+                const auto st = (v - 0.5f) * 48, f = std::pow(2.0f, st / 12), A = (h - 12) / 2.0f - 1, cy = y + A + 2;
+                float g0 = 0, r0 = 0;
+                for (int k = 0; k < w; ++k)
+                {
+                    const auto ph = k / static_cast<float>(w) * tau * 2;
+                    const auto g1 = cy - std::sin(ph) * A, r1 = cy - std::sin(ph * f + spin * 3) * A * 0.85f;
+                    if (k > 0) { cv.line(x + k - 1, g0, x + k, g1, pal::grey, 2); cv.line(x + k - 1, r0, x + k, r1, pal::red); }
+                    g0 = g1; r0 = r1;
+                }
+                const int ly = y + h - 6;
+                cv.line(x, ly, x + w - 1, ly, pal::ink);
+                for (int s = -24; s <= 24; ++s)
+                {
+                    const int X = x + (s + 24) * (w - 1) / 48;
+                    cv.line(X, ly, X, ly + (s % 12 == 0 ? 5 : 2), pal::ink);
+                }
+                cv.rect(x + static_cast<int>((st + 24) / 48 * (w - 1)) - 1, ly - 3, 3, 9, pal::red);
+                break;
+            }
+            case 3:
+            {
+                const auto ov = 4 + v * (w * 0.45f);
+                const auto a2 = x + w / 2.0f + ov / 2, b1 = x + w / 2.0f - ov / 2;
+                for (int k = x + 2; k < static_cast<int>(a2); ++k)
+                {
+                    const auto e = k > b1 ? 1 - (k - b1) / ov : 1.0f;
+                    const auto hh = (h / 2.0f - 3) * e * (0.6f + 0.4f * std::abs(std::sin(k * 0.5f)));
+                    cv.line(k, mid - 6 - hh * 0.4f, k, mid - 6 + hh * 0.4f, pal::ink);
+                }
+                for (int k = static_cast<int>(b1); k < x + w - 2; ++k)
+                {
+                    const auto e = k < a2 ? (k - b1) / ov : 1.0f;
+                    const auto hh = (h / 2.0f - 3) * e * (0.6f + 0.4f * std::abs(std::cos(k * 0.6f)));
+                    for (int j = static_cast<int>(-hh * 0.4f); j < static_cast<int>(hh * 0.4f); ++j) cv.sh(k, mid + 6 + j, 0.5f, pal::ink);
+                }
+                cv.line(b1, mid - 12, a2, mid + 12, pal::red);
+                cv.line(b1, mid + 12, a2, mid - 12, pal::red);
+                cv.line(b1, y, b1, y + h - 1, pal::grey, 1);
+                cv.line(a2, y, a2, y + h - 1, pal::grey, 1);
+                break;
+            }
+            case 4:
+            {
+                const int n = w / 4;
+                for (int k = 0; k < n; ++k)
+                {
+                    const bool held = k / static_cast<float>(n) < v;
+                    const auto bin = p.spectrumBins[static_cast<size_t>(k * 24 / n)].load(std::memory_order_relaxed);
+                    const auto shape = 0.25f + 0.6f * std::abs(std::sin(k * 1.7f) * std::cos(k * 0.3f));
+                    const auto hh = static_cast<int>((h - 4) * (p.frozenSpectrum.load() ? jlimit(0.1f, 1.0f, bin) : shape)
+                                                    * (held ? 1.0f : 0.6f));
+                    if (held) cv.rect(x + k * 4, y + h - hh, 3, hh, pal::red);
+                    else cv.srect(x + k * 4, y + h - hh, 3, hh, 0.45f, pal::ink);
+                }
+                break;
+            }
+            case 5:
+            {
+                const int sx = x + static_cast<int>(w * (1 - v));
+                cv.srect(x + 2, y + 4, sx - x - 3, h - 8, 0.4f, pal::ink);
+                cv.frame(x + 2, y + 4, std::max(2, sx - x - 3), h - 8, pal::ink);
+                cv.rect(sx + 1, y + 4, x + w - sx - 3, h - 8, pal::red);
+                cv.line(sx, y, sx, y + h - 1, pal::ink);
+                break;
+            }
+            default:
+            {
+                for (int k = 0; k < 10; ++k)
+                {
+                    const int X = x + 3 + k * (w - 6) / 10;
+                    const auto hh = static_cast<int>((h - 4) * std::exp(-k / (1 + v * 8)));
+                    if (k == 0) cv.rect(X, y + h - hh, 3, hh, pal::red);
+                    else if (k < 3) cv.rect(X, y + h - hh, 2, hh, pal::ink);
+                    else cv.srect(X - 1, y + h - hh, 4, hh, 0.5f * v + 0.15f, pal::ink);
+                }
+            }
+        }
+    }
+
+    void tile(size_t i, int x, int y, int w, int h)
+    {
+        using namespace warpUI;
+        const int id = tile0 + static_cast<int>(i);
+        cv.rect(x, y, w, h, pal::white);
+        cv.frame(x, y, w, h, hovered(id) || dragId == id ? pal::red : pal::ink);
+        const auto v = eff(i);
+        cv.text(machines[i].name, x + 3.0f, y + 7.5f, 9, pal::ink);
+        cv.text(fmt(i), x + w - 3.0f, y + 7.5f, 10, v > 0.75f ? pal::red : pal::ink, false, 2);
+        art(i, x + 4, y + 11, w - 8, h - 22, v);
+        const int my = y + h - 7, mx = x + 4, mw = w - 8;
+        cv.line(mx, my, mx + mw, my, pal::lg);
+        cv.line(mx, my + 1, mx + mw, my + 1, pal::lg);
+        const int bx = mx + static_cast<int>(baseOf(i) * mw);
+        const int ex = mx + static_cast<int>(jlimit(0.0f, 1.0f, baseOf(i) + depthOf(i)) * mw);
+        for (int k = std::min(bx, ex); k <= std::max(bx, ex); ++k)
+        {
+            cv.p(k, my + 3, pal::red);
+            if (k % 2 == 0) cv.p(k, my + 4, pal::red);
+        }
+        const int vx = mx + static_cast<int>(v * mw);
+        cv.rect(mx, my, std::max(0, vx - mx), 2, pal::ink);
+        cv.rect(vx - 1, my - 2, 3, 6, pal::red);
+        cv.rect(bx, my - 2, 1, 6, pal::ink);
+        reg(x, y, w, h, id, String(machines[i].help) + ". drag to set where it starts, double click resets");
+    }
+
+    // ---------- sections ----------
+    void drawTopBar()
+    {
+        using namespace warpUI;
+        cv.line(0, 22, GW - 1, 22, pal::line);
+        cv.text("dvd.warp", 6, 15.5f, 17, pal::white, true);
+        cv.text(JucePlugin_VersionString, 57, 15.5f, 11, pal::soft);
+        const int follow = roundToInt(param("follow"));
+        cv.text("FOLLOW", 84, 14.2f, 10, pal::soft);
+        static const std::array<const char*, 3> fl {"OFF", "WALK", "SKIP"};
+        static const std::array<const char*, 3> fh {"follow off: the reader plays freely",
+                                                     "walk: sixteenths step across the generations",
+                                                     "skip: every sixteenth picks a new generation and cell"};
+        for (int k = 0; k < 3; ++k) button(116 + k * 28, 6, 26, fl[static_cast<size_t>(k)], follow == k ? 1 : 0, follow0 + k, fh[static_cast<size_t>(k)]);
+        button(200, 6, 30, "ALIGN", follow != 2 ? 3 : param("align") > 0.5f ? 1 : 0, alignB, "align: skip keeps the host's sixteenth and only changes the layer");
+        const bool captured = (p.flags.load() & 1) != 0;
+        button(244, 6, 56, captured ? "SOURCE HELD" : "CAPTURE", captured ? 3 : 2, captureB, "capture: hold up to four beats of input on the source disc");
+        button(306, 6, 30, "DEMO", 0, demoB, "demo: load the demo loop onto the source disc");
+        button(342, 6, 56, "BACK TO INPUT", 0, liveB, "back to input: empty the source and listen to the input again");
+        const bool host = p.hasTransport.load();
+        const bool paused = host ? p.hostHold.load() : !p.localPlay.load();
+        button(548, 6, 52, host ? (paused ? "FOLLOW HOST" : "HOLD DECK") : (paused ? "PLAY" : "PAUSE"),
+               !paused && p.playing.load() ? 1 : 0, playB, "play: start or pause locally, or hold the deck while the host plays");
+        cv.text(host ? "HOST" : "LOCAL", 634, 14.2f, 10, pal::soft, false, 2);
+    }
+
+    void drawDeck()
+    {
+        using namespace warpUI;
+        const auto flags = p.flags.load();
+        const bool captured = (flags & 1) != 0, printing = (flags & 4) != 0;
+        const int prints = captured ? flags >> 3 : 0;
+        const int follow = roundToInt(param("follow"));
+        const int act = std::clamp(p.shownLayer.load(), 0, 3);
+        const int step = p.shownSlice.load();
+        const bool tailPatch = param("patch") > 0.5f;
+        windowBox(6, 26, 624, 180, "DECK", {});
+        const String layerName = act == 0 ? String("SOURCE") : "P" + String(act);
+        cv.text(captured ? "reading " + layerName + String::fromUTF8("  ·  ") + (follow == 1 ? "WALK  " : follow == 2 ? "SKIP  " : "")
+                               + (follow > 0 ? "STEP " : "SECTOR ") + String(step + 1).paddedLeft('0', 2) + " / 16"
+                         : String("ready for input"), 56, 34.6f, 10, pal::white);
+        const bool tail = param("printTail") > 0.5f;
+        const int src = roundToInt(param("print"));
+        bandChip(392, 28, 44, "FREEZE", p.frozenSpectrum.load() && captured, freezeB, "freeze: hold the spectrum of the selected disc");
+        bandChip(440, 28, 46, printing ? "FINISH" : "PRINT >", printing, printB, "print: record the chosen tap onto the next disc");
+        bandChip(490, 28, 36, tail ? "TAIL" : src == 1 ? "SPEC" : src == 2 ? "READ" : "MIX", false, printSrc, "print source: what gets burned, mix, spectrum, reader or tail. click to cycle");
+        bandChip(530, 28, 96, tailPatch ? "TAIL > LAYER" : "SPECTRUM > POS", false, patchB, "patch: spectrum bends the reader, or the tail picks the next layer. click to switch");
+        measuring(10, 40, 616, 162);
+
+        const auto d = discs();
+        const auto readPhase = p.readPosition.load();
+        const auto readMark = follow > 0 ? (step + 0.5f) / 16.0f : readPhase;
+        const auto progress = p.printProgress.load();
+        const int pending = printing ? std::min(3, prints + 1) : -1;
+        static const std::array<uint32_t, 4> types {pal::ink, pal::green, pal::cyan, pal::mag};
+        for (int k = 3; k >= 1; --k)
+        {
+            const auto dk = d[static_cast<size_t>(k)];
+            const bool have = k <= prints;
+            const bool reading = have && k == act;
+            disc(110, dk.cy, dk.rx, dk.ry, spin * (reading ? 1.0f : 0.3f), k * 1.7f, reading, types[static_cast<size_t>(k)],
+                 have || k == pending ? 1 : 2, readMark, k == pending ? progress : 0.0f);
+            cv.rect(22, dk.cy - 5, 16, 9, reading ? pal::red : have ? pal::white : pal::well);
+            cv.frame(22, dk.cy - 5, 16, 9, hovered(tag0 + k) ? pal::red : have ? pal::ink : pal::grey);
+            cv.text("P" + String(k), 30, dk.cy + 1.7f, 9, reading ? pal::white : have ? pal::ink : pal::grey, false, 1);
+            reg(22, dk.cy - 5, 16, 9, tag0 + k, "P" + String(k) + ": click to choose this disc for freeze");
+            if (have)
+            {
+                const bool solo = p.soloLayer.load() == k;
+                cv.rect(11, dk.cy - 5, 9, 9, solo ? pal::red : pal::chip);
+                cv.frame(11, dk.cy - 5, 9, 9, hovered(solo1 + k - 1) ? pal::red : pal::ink);
+                cv.text("S", 15.5f, dk.cy + 1.7f, 9, solo ? pal::white : pal::ink, false, 1);
+                reg(11, dk.cy - 5, 9, 9, solo1 + k - 1, "solo: listen to this print alone. overrides morph Y");
+            }
+            if (p.freezeLayer.load() == k && captured) cv.rect(40, dk.cy - 1, 3, 3, pal::cyan);
+        }
+        cv.line(14, 100, 206, 100, pal::grey, 2);
+        cv.text("PRINTS · burned from the out", 40, 106.4f, 8, pal::dg);
+        disc(110, d[0].cy, d[0].rx, d[0].ry, spin * (act == 0 ? 1.0f : 0.3f), 0, captured && act == 0, pal::ink,
+             captured ? 0 : 2, readMark, 0);
+        cv.rect(10, 41, 48, 11, act == 0 && captured ? pal::red : pal::ink);
+        cv.frame(10, 41, 48, 11, hovered(tag0) ? pal::red : pal::ink);
+        cv.text("SOURCE", 34, 48.8f, 10, pal::white, false, 1);
+        reg(10, 41, 48, 11, tag0, "source: the pressed master. click to choose it for freeze");
+        if (p.freezeLayer.load() == 0 && captured) cv.rect(60, 45, 3, 3, pal::cyan);
+        cv.text(captured ? "CAPTURED INPUT" : "EMPTY · press CAPTURE or DEMO", 66, 49, 8, pal::ink);
+        reg(30, 52, 180, 140, discArea, follow > 0 ? "drag sideways to offset the step" : "drag around the disc to move the reader");
+
+        // reader beam from the disc being read
+        if (captured)
+        {
+            const auto a = d[static_cast<size_t>(act)];
+            const int lx = 110 + a.rx;
+            cv.line(lx - 14, a.cy - 2, 214, a.cy - 2, pal::red);
+            cv.line(214, a.cy - 2, 214, 88, pal::red);
+            cv.rect(lx - 16, a.cy - 3, 3, 3, pal::red);
+        }
+        drawReader();
+        drawFreezeWindow(captured);
+        drawBlend();
+        drawSmear();
+        // morph tags under the stations
+        const std::array<std::pair<size_t, int>, 4> tags {{{0, 240}, {4, 330}, {5, 404}, {6, 476}}};
+        for (const auto& [i, x] : tags)
+        {
+            const auto dv = depthOf(i);
+            cv.rect(x, 122, 28, 9, pal::red);
+            cv.frame(x, 122, 28, 9, pal::ink);
+            cv.text("M" + String(dv >= 0 ? "+" : "") + String(roundToInt(dv * 100)), x + 14.0f, 128.7f, 8, pal::white, false, 1);
+        }
+        const auto arrow = [this](int x0, int x1, int y)
+        {
+            cv.line(x0, y, x1, y, pal::ink);
+            cv.line(x1 - 2, y - 2, x1, y, pal::ink);
+            cv.line(x1 - 2, y + 2, x1, y, pal::ink);
+        };
+        arrow(289, 295, 86); arrow(367, 373, 86); arrow(437, 445, 86);
+        drawOut();
+        cv.line(518, 86, 523, 86, pal::ink);
+        // print return path
+        const int ox = 524, ow = 98, py = 194;
+        const int target = std::min(3, prints + 1);
+        const auto pd = d[static_cast<size_t>(target)];
+        const auto pathColour = printing ? pal::red : pal::ink;
+        cv.line(ox + ow / 2, 144, ox + ow / 2, py, pathColour);
+        cv.line(ox + ow / 2, py, 206, py, pathColour);
+        cv.line(206, py, 206, pd.cy + 2, pathColour);
+        cv.line(206, pd.cy + 2, 110 + pd.rx + 2, pd.cy + 2, pathColour);
+        cv.rect(380, py - 5, 64, 10, printing ? pal::red : pal::white);
+        cv.frame(380, py - 5, 64, 10, pal::ink);
+        cv.text(printing ? "WRITING " + String(roundToInt(progress * 100)) + "%" : String("PRINT > P") + String(target),
+                412, py + 2.0f, 9, printing ? pal::white : pal::ink, false, 1);
+        // control path
+        const bool flash = tailFlash > 0;
+        if (tailPatch)
+        {
+            cv.line(500, 112, 500, 182, flash ? pal::red : pal::grey, 2);
+            cv.line(500, 182, 214, 182, flash ? pal::red : pal::grey, 2);
+            cv.rect(286, 178, 92, 9, pal::well);
+            cv.text("TAIL > NEXT LAYER", 332, 184.5f, 9, flash ? pal::red : pal::dg, false, 1);
+        }
+        else
+        {
+            const auto c = p.frozenSpectrum.load() ? pal::red : pal::grey;
+            cv.line(330, 120, 330, 140, c, 2);
+            cv.line(330, 140, 255, 140, c, 2);
+            cv.line(255, 140, 255, 106, c, 2);
+            cv.rect(260, 136, 66, 9, pal::well);
+            cv.text("SPECTRUM > POS", 293, 142.5f, 8, c == pal::red ? pal::red : pal::dg, false, 1);
+        }
+        cv.line(580, 152, 590, 152, pal::ink);
+        cv.text("AUDIO", 593, 154.5f, 8, pal::dg);
+        cv.line(580, 162, 590, 162, pal::red, 2);
+        cv.text("CONTROL", 593, 164.5f, 8, pal::dg);
+    }
+
+    void drawReader()
+    {
+        using namespace warpUI;
+        const int x0 = 222, x1 = 288, ry = 56, ty = 80;
+        cv.text("READER", x0, 49, 9, hovered(readerObj) ? pal::red : pal::dg);
+        cv.line(x0, ry, x1, ry, pal::ink);
+        cv.line(x0, ry + 3, x1, ry + 3, pal::ink);
+        for (int x = x0; x <= x1; x += 6) { cv.p(x, ry + 1, pal::grey); cv.p(x, ry + 2, pal::grey); }
+        cv.rect(x0 - 1, ry - 2, 2, 8, pal::ink);
+        cv.rect(x1, ry - 2, 2, 8, pal::ink);
+        for (int j = 0; j < 12; ++j)
+            for (int x = x0; x <= x1; ++x)
+            {
+                const auto ph = (x - trackScroll) * 0.45f + j * 0.9f;
+                const bool pit = std::sin(ph) > 0.2f && std::sin(ph * 0.31f + j) > -0.4f;
+                if (j == 0 || j == 11) cv.p(x, ty + j, pal::ink);
+                else if (pit && j % 3 != 0) cv.p(x, ty + j, pal::ink);
+                else cv.sh(x, ty + j, 0.12f, pal::ink);
+            }
+        const int sx = x0 + 6 + static_cast<int>(p.readPosition.load() * (x1 - x0 - 12));
+        cv.rect(sx - 9, ry - 4, 20, 13, pal::ink);
+        cv.rect(sx - 10, ry - 5, 20, 13, pal::ink);
+        cv.rect(sx - 8, ry - 3, 16, 9, pal::dg);
+        for (int yy = -3; yy <= 3; ++yy)
+            for (int xx = -3; xx <= 3; ++xx)
+            {
+                const auto r = std::hypot(static_cast<float>(xx), static_cast<float>(yy));
+                if (r < 3.5f) cv.p(sx + xx, ry + 1 + yy, r < 1.5f ? pal::white : pal::grey);
+            }
+        cv.line(sx, ry + 8, sx, ty + 5, pal::red);
+        cv.line(sx - 1, ry + 9, sx - 3, ty + 1, pal::red);
+        cv.line(sx + 1, ry + 9, sx + 3, ty + 1, pal::red);
+        cv.rect(sx - 2, ty + 4, 5, 4, pal::red);
+        cv.text(String(p.readSpeed.load(), 2) + "x", x1, 104, 8, pal::dg, false, 2);
+        reg(x0, 44, x1 - x0, 64, readerObj, "READER: the sled rides the rail and its red beam reads the track. position moves the sled, rate moves the track");
+    }
+
+    void drawFreezeWindow(bool captured)
+    {
+        using namespace warpUI;
+        const int x = 296, y = 54, w = 68, h = 64;
+        cv.rect(x + 3, y + 3, w, h, pal::ink);
+        cv.rect(x, y, w, h, pal::win);
+        cv.frame(x, y, w, h, hovered(freezeObj) ? pal::red : pal::ink);
+        cv.rect(x + 1, y + 1, w - 2, 8, pal::red);
+        cv.line(x + 1, y + 9, x + w - 2, y + 9, pal::ink);
+        cv.rect(x + 3, y + 3, 4, 4, pal::white);
+        cv.text("FREEZE", x + 10.0f, y + 7.3f, 9, pal::white);
+        cv.rect(x + 3, y + 12, w - 6, h - 15, pal::ink);
+        if (!p.frozenSpectrum.load())
+        {
+            cv.line(x + 6, y + h - 8, x + w - 7, y + h - 8, pal::grey);
+            cv.text(captured ? "CLICK" : "EMPTY", x + w / 2.0f, y + 36.0f, 8, pal::grey, false, 1);
+        }
+        else
+            for (int r = 0; r < 9; ++r)
+            {
+                const auto& bins = ridges[static_cast<size_t>((ridgeHead + 9 - 1 - r) % 9)];
+                const int by = y + h - 6 - r * 5;
+                float q = 0;
+                for (int c = 0; c < w - 10; ++c)
+                {
+                    const auto b = bins[static_cast<size_t>(c * 24 / (w - 10))];
+                    const auto Y = by - b * 9;
+                    if (c > 0)
+                    {
+                        for (int yy = static_cast<int>(std::min(q, Y)); yy < by; ++yy) cv.p(x + 5 + c, yy, pal::ink);
+                        cv.line(x + 4 + c, q, x + 5 + c, Y, r == 0 ? pal::red : pal::white);
+                    }
+                    q = Y;
+                }
+            }
+        reg(x, y, w, h, freezeObj, "FREEZE: each line is a held spectrum, stacked like ice, the newest red. click to freeze the selected disc");
+    }
+
+    void drawBlend()
+    {
+        using namespace warpUI;
+        const int x = 374, y = 66, w = 62, h = 40;
+        cv.rect(x + 3, y + 3, w, h, pal::ink);
+        cv.rect(x, y, w, h, pal::win);
+        cv.frame(x, y, w, h, hovered(blendObj) ? pal::red : pal::ink);
+        for (const auto& [sx, sy] : std::array<std::pair<int, int>, 4>{{{x + 3, y + 3}, {x + w - 4, y + 3}, {x + 3, y + h - 4}, {x + w - 4, y + h - 4}}})
+        {
+            cv.p(sx, sy, pal::ink); cv.p(sx - 1, sy, pal::dg); cv.p(sx + 1, sy, pal::dg); cv.p(sx, sy - 1, pal::dg); cv.p(sx, sy + 1, pal::dg);
+        }
+        cv.text("BLEND", x + w / 2.0f, y + 8.5f, 8, pal::ink, false, 1);
+        cv.text("R", x + 6.0f, y + 24.0f, 8, pal::ink);
+        cv.text("S", x + w - 10.0f, y + 24.0f, 8, pal::red);
+        cv.rect(x + 12, y + 19, w - 24, 3, pal::ink);
+        for (int k = 0; k <= 8; ++k)
+        {
+            const int X = x + 12 + k * (w - 24) / 8;
+            cv.line(X, y + 25, X, y + (k % 4 == 0 ? 29 : 27), pal::ink);
+        }
+        const int fx = x + 12 + static_cast<int>(p.shownBlend.load() * (w - 24));
+        cv.rect(fx - 3, y + 14, 7, 13, pal::ink);
+        cv.rect(fx - 2, y + 15, 5, 11, pal::white);
+        cv.line(fx, y + 15, fx, y + 25, pal::red);
+        cv.srect(x + 4, y + 32, fx - x - 4, 5, 0.45f, pal::ink);
+        cv.rect(fx, y + 32, x + w - 4 - fx, 5, pal::red);
+        reg(x, y, w, h, blendObj, "BLEND: a crossfader. left = reader, right = frozen spectrum");
+    }
+
+    void drawSmear()
+    {
+        using namespace warpUI;
+        const int x0 = 446, y0 = 64;
+        cv.text("SMEAR", x0, 49, 9, hovered(smearObj) ? pal::red : pal::dg);
+        const auto v = p.shownSmear.load();
+        for (int k = 5; k >= 0; --k)
+        {
+            const int X = x0 + static_cast<int>(k * (5 + v * 6)), Y = y0 + static_cast<int>(k * (2 + v * 3));
+            const auto lv = k == 0 ? 1.0f : std::max(0.08f, 0.7f - k * 0.12f) * (0.4f + v);
+            for (int c = 0; c < 26; ++c)
+            {
+                const auto A = std::abs(trace[static_cast<size_t>(c * 4)]) * 22 + 1;
+                for (int j = static_cast<int>(-A); j < static_cast<int>(A); ++j)
+                {
+                    if (k == 0) cv.p(X + c, Y + 12 + j, c % 2 ? pal::ink : pal::dg);
+                    else cv.sh(X + c, Y + 12 + j, lv * (1 - std::abs(j) / (A + 2)), pal::ink);
+                }
+            }
+            if (k == 1) cv.frame(X - 1, Y, 28, 25, tailFlash > 0 ? pal::red : pal::grey);
+        }
+        for (int k = 0; k < static_cast<int>(v * 120); ++k)
+        {
+            const auto s = static_cast<float>((k * 9301 + 49297) % 233280) / 233280.0f;
+            const auto s2 = static_cast<float>((k * 49297 + 9301) % 233280) / 233280.0f;
+            cv.sh(x0 + 30 + s * 40, y0 + 20 + s2 * 26, 0.6f, pal::ink);
+        }
+        reg(x0, 44, 72, 70, smearObj, "SMEAR: every cut leaves echoes that drift away and dissolve");
+    }
+
+    void drawOut()
+    {
+        using namespace warpUI;
+        const int ox = 524, oy = 46, ow = 98, oh = 96;
+        station(ox, oy, ow, oh, "OUT");
+        // scrolling spectrum, newest on the right; red where the deck changed the input
+        const int cols = ow - 6;
+        for (int c = 0; c < cols; ++c)
+        {
+            const auto& col = waterfall[static_cast<size_t>((column + c * history / cols) % history)];
+            for (int b = 0; b < bands; ++b)
+            {
+                const int y = oy + 12 + (bands - 1 - b) * 3;
+                for (int k = 0; k < 3; ++k)
+                {
+                    if (col.heat[static_cast<size_t>(b)] > 0.5f && col.level[static_cast<size_t>(b)] > 0.2f) cv.sh(ox + 3 + c, y + k, 0.8f, pal::red);
+                    else cv.sh(ox + 3 + c, y + k, col.level[static_cast<size_t>(b)], pal::ink);
+                }
+            }
+        }
+        // peak meters
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const auto db = Decibels::gainToDecibels(peaks[static_cast<size_t>(ch)], -48.0f);
+            const int active = jlimit(0, 6, roundToInt((db + 48) / 8));
+            for (int s = 0; s < 6; ++s)
+                cv.rect(ox + 4 + ch * 6, oy + oh - 4 - s * 3, 4, 2, s >= active ? pal::lg : s >= 5 ? pal::red : pal::ink);
+        }
+        reg(ox, oy, ow, oh, outObj, "OUT: scrolling spectrum of what you hear. red = what the deck added to the input");
+    }
+
+    void drawMachines()
+    {
+        using namespace warpUI;
+        windowBox(6, 210, 624, 88, "MACHINES", "reader · spectrum · tail");
+        cv.text("bracket = morph range", 624, 218.4f, 10, pal::white, false, 2);
+        for (size_t i = 0; i < 7; ++i) tile(i, 12 + static_cast<int>(i) * 88, 226, 84, 68);
+    }
+
+    void drawMorph()
+    {
+        using namespace warpUI;
+        const auto flags = p.flags.load();
+        const bool kept = (flags & 2) != 0;
+        windowBox(6, 302, 624, 92, "MORPH", "X clean > broken · Y source > newest");
+        const int memory = roundToInt(param("memory"));
+        bandChip(412, 304, 54, kept ? "LOOP KEPT" : "KEEP LAST", kept, keepB, "keep: loop the last moves of the deck. touch a control to take over");
+        static const std::array<const char*, 3> ml {"1", "2", "4"};
+        for (int k = 0; k < 3; ++k) bandChip(470 + k * 14, 304, 12, ml[static_cast<size_t>(k)], memory == k, mem0 + k, "loop length in bars for keep");
+        bandChip(516, 304, 40, "STOP", false, stopB, "stop: release the kept loop");
+        cv.text(kept ? (p.playing.load() ? "LOOP PLAYING" : "LOOP HELD") : "BUFFER LIVE", 624, 310.4f, 9, pal::white, false, 2);
+        cv.rect(10, 316, 614, 74, pal::white);
+        cv.frame(10, 316, 614, 74, pal::ink);
+        const auto mx = param("morphX"), my = param("morphY");
+        const int top = 319, lh = 9;
+        for (size_t i = 0; i < 7; ++i)
+        {
+            const int y = top + static_cast<int>(i) * lh;
+            const int id = lane0 + static_cast<int>(i);
+            const bool hv = hovered(id) || hovered(tile0 + static_cast<int>(i)) || dragId == id;
+            cv.text(machines[i].lane, 14, y + 6.5f, 8, hv ? pal::red : pal::ink);
+            cv.rect(44, y + 3, 3, 3, machines[i].colour);
+            const auto b = baseOf(i), dv = depthOf(i);
+            for (int x = 0; x < laneW; ++x)
+            {
+                const auto v = jlimit(0.0f, 1.0f, b + dv * x / (laneW - 1.0f));
+                for (int j = 0; j < lh - 2; ++j) cv.sh(laneX + x, y + j, v * 0.85f, hv ? pal::red : pal::ink);
+            }
+            reg(10, y, laneX + laneW - 10, lh, id, String("lane ") + machines[i].name
+                + ": dither = its value along morph X. drag up or down to set how far morph moves it");
+        }
+        const int LX = laneX + static_cast<int>(mx * (laneW - 1));
+        cv.line(LX, 317, LX, 388, pal::red);
+        cv.line(LX + 1, 317, LX + 1, 388, pal::red);
+        for (int i = 0; i < 7; ++i)
+        {
+            const int y = top + i * lh + lh / 2 - 2;
+            cv.rect(LX - 2, y, 6, 4, pal::red);
+            cv.frame(LX - 2, y, 6, 4, pal::ink);
+        }
+        reg(laneX - 4, 316, laneW + 8, 74, laser, "morph X: drag the laser. every machine moves along its own range at once");
+        // re-register lanes on top of the laser area only at the label column, so lanes stay draggable
+        for (int i = 0; i < 7; ++i) reg(10, top + i * lh, laneX - 12, lh, lane0 + i, "lane: drag up or down to set the morph depth");
+
+        // XY morph field
+        const int fx = padX, fy = padY, fw = padW, fh = padH;
+        const int prints = (flags & 1) != 0 ? flags >> 3 : 0;
+        for (int b = 0; b < 4; ++b)
+        {
+            const int y = fy + fh - (b + 1) * fh / 4;
+            cv.srect(fx, y, fw, fh / 4, b == 0 ? 0.04f : 0.06f + b * 0.05f, b <= prints ? pal::ink : pal::lg);
+        }
+        cv.frame(fx - 1, fy - 1, fw + 2, fh + 2, hovered(pad) ? pal::red : pal::ink);
+        for (int b = 1; b < 4; ++b)
+        {
+            const int y = fy + fh - b * fh / 4;
+            for (int x = fx; x < fx + fw; x += 2) cv.p(x, y, pal::lg);
+        }
+        static const std::array<const char*, 4> gens {"SRC", "P1", "P2", "P3"};
+        const int solo = p.shownSolo.load();
+        for (int b = 0; b < 4; ++b)
+            cv.text(gens[static_cast<size_t>(b)], fx + fw + 4.0f, fy + fh - b * fh / 4.0f - 4.5f, 8,
+                    b == solo ? pal::red : b <= prints ? pal::dg : pal::lg);
+        for (size_t k = 1; k < trail.size(); ++k)
+        {
+            const auto a = trail[(trailHead + k - 1) % trail.size()], c = trail[(trailHead + k) % trail.size()];
+            cv.line(fx + a.x * (fw - 1), fy + fh - 1 - a.y * (fh - 1), fx + c.x * (fw - 1), fy + fh - 1 - c.y * (fh - 1), pal::grey);
+        }
+        const int cx = fx + static_cast<int>(mx * (fw - 1)), cy = fy + fh - 1 - static_cast<int>(my * (fh - 1));
+        cv.line(cx, fy, cx, fy + fh - 1, pal::red, 1);
+        cv.line(fx, cy, fx + fw - 1, cy, pal::red, 1);
+        cv.rect(cx - 3, cy - 3, 7, 7, pal::red);
+        cv.frame(cx - 3, cy - 3, 7, 7, pal::ink);
+        reg(fx - 1, fy - 1, fw + 20, fh + 2, pad, "morph field: X = clean to broken, Y = source to newest print. the grey trail is your last moves");
+        const int rx = 556;
+        cv.text("X", rx, 327, 9, pal::dg);
+        cv.text(String(roundToInt(mx * 100)), 620, 327, 10, pal::ink, false, 2);
+        cv.text("clean > broken", rx, 335, 8, pal::dg);
+        cv.text("Y", rx, 349, 9, pal::dg);
+        cv.text(solo == 0 ? String("SOURCE") : "P" + String(solo), 620, 349, 10, pal::red, false, 2);
+        cv.text("source > newest", rx, 357, 8, pal::dg);
+        cv.text("KEEP", rx, 371, 9, pal::dg);
+        cv.text(kept ? String(1 << memory) + " BAR" : String("LIVE"), 620, 371, 10, pal::ink, false, 2);
+        cv.text(p.soloLayer.load() > 0 ? "S button holds Y" : "touch to take over", rx, 379, 8, pal::dg);
+    }
+
+    void drawStatus()
+    {
+        using namespace warpUI;
+        cv.line(0, 397, GW - 1, 397, pal::line);
+        String help = "WARP: one source, three printed generations. morph X bends every machine, Y travels through the generations";
+        for (auto it = regions.rbegin(); it != regions.rend(); ++it)
+            if (it->id == hover) { help = it->help; break; }
+        cv.text("> " + help, 6, 407, 11, pal::white);
+    }
+
+    // ---------- analysis ----------
+    void timerCallback() override
+    {
+        spin += 0.05f;
+        trackScroll += p.readSpeed.load() * 3.0f;
+        const auto tailNow = p.tailEvent.load();
+        tailFlash = tailNow != lastTail ? 8 : std::max(0, tailFlash - 1);
+        lastTail = tailNow;
+        if (++frameCount % 6 == 0 && p.frozenSpectrum.load())
+        {
+            for (size_t b = 0; b < 24; ++b) ridges[ridgeHead][b] = jlimit(0.0f, 1.0f, p.spectrumBins[b].load(std::memory_order_relaxed));
+            ridgeHead = (ridgeHead + 1) % 9;
+        }
+        if (frameCount % 2 == 0)
+        {
+            trail[trailHead] = {param("morphX"), param("morphY")};
+            trailHead = (trailHead + 1) % trail.size();
+        }
+        p.motionQueue.read(p.motionQueue.getNumReady());
+        analyse();
+        repaint();
+    }
+
+    void analyse()
     {
         const auto read = p.monitorQueue.read(p.monitorQueue.getNumReady());
         if (read.blockSize1 + read.blockSize2 == 0) return;
-        const auto last = read.blockSize2 != 0 ? read.startIndex2 + read.blockSize2 - 1
-                                              : read.startIndex1 + read.blockSize1 - 1;
+        const auto last = read.blockSize2 != 0 ? read.startIndex2 + read.blockSize2 - 1 : read.startIndex1 + read.blockSize1 - 1;
         const auto& frame = p.monitorFrames[static_cast<size_t>(last)];
-        for (auto& peak : peaks) peak *= 0.88f;
-        const auto measure = [&](int start, int count)
+        for (auto& pk : peaks) pk *= 0.85f;
+        for (const auto& pair : frame.output)
         {
-            for (int i = start; i < start + count; ++i)
-                for (const auto& pair : p.monitorFrames[static_cast<size_t>(i)].output)
-                {
-                    peaks[0] = std::max(peaks[0], std::abs(pair.l));
-                    peaks[1] = std::max(peaks[1], std::abs(pair.r));
-                }
-        };
-        measure(read.startIndex1, read.blockSize1);
-        measure(read.startIndex2, read.blockSize2);
-        output = frame.output;
+            peaks[0] = std::max(peaks[0], std::abs(pair.l));
+            peaks[1] = std::max(peaks[1], std::abs(pair.r));
+        }
         for (size_t i = 0; i < frame.input.size(); ++i)
         {
-            const auto input = frame.input[i];
-            const auto signal = frame.output[i];
             const auto windowGain = 0.5f - 0.5f * std::cos(tau * static_cast<float>(i) / MonitorFrame::size);
-            inputTrace[i] = input;
-            spectrum[i] = 0.5f * (signal.l + signal.r) * windowGain;
-            difference[i] = spectrum[i] - 0.5f * (input.l + input.r) * windowGain;
+            spectrum[i] = 0.5f * (frame.output[i].l + frame.output[i].r) * windowGain;
+            difference[i] = spectrum[i] - 0.5f * (frame.input[i].l + frame.input[i].r) * windowGain;
         }
+        for (size_t i = 0; i < trace.size(); ++i) trace[i] = 0.5f * (frame.output[i * 8].l + frame.output[i * 8].r);
         fft.performFrequencyOnlyForwardTransform(spectrum.data(), true);
         fft.performFrequencyOnlyForwardTransform(difference.data(), true);
-        for (int row = 0; row < bands; ++row)
+        auto& col = waterfall[static_cast<size_t>(column)];
+        for (int b = 0; b < bands; ++b)
         {
-            const auto logBin = [](int band)
-            {
-                return roundToInt(std::pow(MonitorFrame::size / 2.0f, static_cast<float>(band) / bands));
-            };
-            const auto first = logBin(row);
-            const auto lastBin = std::max(first + 1, logBin(row + 1));
+            const auto logBin = [](int band) { return roundToInt(std::pow(MonitorFrame::size / 2.0f, static_cast<float>(band) / bands)); };
+            const auto first = logBin(b);
+            const auto lastBin = std::max(first + 1, logBin(b + 1));
             const auto intensity = [&](const auto& values)
             {
                 const auto peak = *std::max_element(values.begin() + first, values.begin() + lastBin);
                 const auto db = Decibels::gainToDecibels(4.0f * peak / MonitorFrame::size, -65.0f);
                 return jlimit(0.0f, 1.0f, (db + 65) / 58);
             };
-            const auto level = intensity(spectrum);
-            const auto delta = intensity(difference);
-            const auto heat = jlimit(0.0f, 1.0f, (delta - 0.15f) * 1.25f);
-            const auto signal = ink.interpolatedWith(chip, level);
-            const auto changed = ink.interpolatedWith(Colour{0xffff3c27}, delta);
-            waterfall.setPixelAt(column, bands - 1 - row, signal.interpolatedWith(changed, heat));
+            col.level[static_cast<size_t>(b)] = intensity(spectrum);
+            col.heat[static_cast<size_t>(b)] = intensity(difference);
         }
         column = (column + 1) % history;
     }
 
-    void paintInput(Graphics& g, Rectangle<int> area, bool captured) const
-    {
-        box(g, area, facePaper, facePaper);
-        for (int i = 1; i < 8; ++i)
-        {
-            const auto x = area.getX() + i * area.getWidth() / 8;
-            g.setColour(grid);
-            for (int y = area.getY() + 4; y < area.getBottom() - 3; y += 5) g.fillRect(x, y, 1, 1);
-        }
-        const auto width = static_cast<size_t>(area.getWidth());
-        for (int x = 1; x < area.getWidth() - 1; ++x)
-        {
-            const auto first = static_cast<size_t>(x - 1) * inputTrace.size() / width;
-            const auto end = static_cast<size_t>(x) * inputTrace.size() / width;
-            float lo = 0, hi = 0;
-            for (auto i = first; i < end; ++i)
-            {
-                lo = std::min({lo, inputTrace[i].l, inputTrace[i].r});
-                hi = std::max({hi, inputTrace[i].l, inputTrace[i].r});
-            }
-            const auto range = (area.getHeight() - 6) * 0.48f;
-            const auto at = static_cast<float>(area.getX() + x);
-            stroke(g, {at, area.getCentreY() - jmin(1.0f, hi * 2) * range},
-                      {at, area.getCentreY() - jmax(-1.0f, lo * 2) * range + 1}, captured ? grey : ink, 1);
-        }
-        g.setColour(captured ? grey : red);
-        g.fillRect(area.getRight() - 3, area.getY() + 5, 1, area.getHeight() - 10);
-    }
-
-    void paintOut(Graphics& g, Rectangle<int> area) const
-    {
-        auto body = area.withTrimmedBottom(19);
-        auto meters = body.removeFromRight(23);
-        body.removeFromRight(8);
-        auto scope = body.removeFromRight(75);
-        auto spectral = body.withTrimmedRight(8);
-        box(g, spectral, ink);
-        g.setImageResamplingQuality(Graphics::lowResamplingQuality);
-        const auto first = (history - column) * spectral.getWidth() / history;
-        g.drawImage(waterfall, spectral.getX(), spectral.getY(), first, spectral.getHeight(),
-                    column, 0, history - column, bands);
-        if (column != 0)
-            g.drawImage(waterfall, spectral.getX() + first, spectral.getY(), spectral.getWidth() - first,
-                        spectral.getHeight(), 0, 0, column, bands);
-        g.setColour(white.withAlpha(0.16f));
-        for (int y = spectral.getY() + 13; y < spectral.getBottom(); y += 14)
-            g.fillRect(spectral.getX(), y, spectral.getWidth(), 1);
-        box(g, scope, ink);
-        const auto c = scope.getCentre().toFloat();
-        const auto r = 0.43f * std::min(scope.getWidth(), scope.getHeight());
-        g.setColour(grey.withAlpha(0.75f));
-        g.drawEllipse(c.x - r, c.y - r, 2 * r, 2 * r, 1);
-        stroke(g, {c.x - r, c.y}, {c.x + r, c.y}, grey, 1);
-        stroke(g, {c.x, c.y - r}, {c.x, c.y + r}, grey, 1);
-        for (size_t i = 0; i < output.size(); i += 2)
-        {
-            const auto sample = output[i];
-            const auto side = jlimit(-1.0f, 1.0f, 1.6f * (sample.l - sample.r));
-            const auto mid = jlimit(-1.0f, 1.0f, 1.6f * (sample.l + sample.r));
-            g.setColour(i < output.size() / 2 ? chip : Colour{0xffff3c27});
-            g.fillRect(roundToInt(c.x + r * side), roundToInt(c.y - r * mid), 2, 1);
-        }
-        for (int channel = 0; channel < 2; ++channel)
-        {
-            const auto db = Decibels::gainToDecibels(peaks[static_cast<size_t>(channel)], -48.0f);
-            const auto active = jlimit(0, 16, roundToInt((db + 48) / 3));
-            for (int segment = 0; segment < 16; ++segment)
-            {
-                g.setColour(segment >= active ? grid : (segment >= 13 ? red : ink));
-                g.fillRect(meters.getX() + 4 + 10 * channel, meters.getBottom() - 4 -
-                           segment * (meters.getHeight() - 4) / 16, 5, 3);
-            }
-        }
-        const auto label = [y = area.getBottom() - 16, &g](Rectangle<int> rct, const String& title)
-        {
-            text(g, grey, 10, title, {rct.getX(), y, rct.getWidth(), 16});
-        };
-        label(spectral, "SPECTRAL HISTORY");
-        text(g, red, 10, "OUT - IN", spectral.withY(area.getBottom() - 16).withHeight(16),
-             Justification::centredRight);
-        label(scope, "STEREO");
-        label(meters, "L R");
-    }
-
-private:
-    static constexpr int history = 192, bands = 24;
-    Image waterfall{Image::RGB, history, bands, true};
-    int column = 0;
-    dsp::FFT fft{MonitorFrame::fftOrder};
-    std::array<float, MonitorFrame::size * 2> spectrum {}, difference {};
-    std::array<Stereo, MonitorFrame::size> inputTrace {}, output {};
-    std::array<float, 2> peaks {};
-};
-
-void drawMotion(Graphics& g, Rectangle<int> area, const MotionTrace& trace, int bars, bool running)
-{
-    static constexpr std::array<const char*, 5> labels {"POSITION", "RATE", "PITCH", "SMEAR", "MORPH"};
-    auto legend = area.removeFromLeft(175);
-    const auto left = area.getX();
-    const auto laneHeight = area.getHeight() / static_cast<int>(labels.size());
-    const auto width = static_cast<float>(area.getWidth() - 1);
-    const auto loopStart = trace.kept ? left : roundToInt(area.getRight() - width * bars / 4.0f);
-    g.setColour(red.withAlpha(0.065f));
-    g.fillRect(area.withLeft(loopStart));
-    for (int tick = 0; tick <= 16; ++tick)
-    {
-        const auto x = left + width * tick / 16.0f;
-        stroke(g, {x, static_cast<float>(area.getY())}, {x, static_cast<float>(area.getBottom())},
-               tick % 4 == 0 ? grey : grid, 1);
-    }
-    for (size_t lane = 0; lane < labels.size(); ++lane)
-    {
-        const auto y = area.getY() + static_cast<int>(lane) * laneHeight;
-        text(g, ink, 11, labels[lane], {legend.getX(), y, legend.getWidth(), laneHeight});
-        g.setColour(grid);
-        g.fillRect(left, y + laneHeight - 1, area.getWidth(), 1);
-        Path path;
-        for (int i = trace.first; i < tracePoints; ++i)
-        {
-            const auto& m = trace.points[static_cast<size_t>(i)];
-            const std::array<float, 5> values {m.x, m.y, (m.rateShift + 24) / 48, m.smear, m.link};
-            const auto x = left + width * i / (tracePoints - 1);
-            const auto at = y + 3 + (1 - values[lane]) * (laneHeight - 6);
-            if (i == trace.first) path.startNewSubPath(x, at);
-            else { path.lineTo(x, path.getCurrentPosition().y); path.lineTo(x, at); }
-        }
-        g.setColour(lane == 4 ? red : ink);
-        g.strokePath(path, PathStrokeType(lane == 4 ? 1.7f : 1.0f));
-    }
-    g.setColour(red);
-    g.drawRect(area.withLeft(loopStart), 1);
-    if (trace.kept)
-    {
-        const auto x = left + trace.cursor * width;
-        const auto y = static_cast<float>(area.getY());
-        const auto colour = running ? red : grey;
-        stroke(g, {x, y}, {x, static_cast<float>(area.getBottom())}, colour);
-        marker(g, {x, y + 3}, 4, colour, ink);
-    }
-}
-} // namespace warpUI
-
-class Editor final : public AudioProcessorEditor, private Timer
-{
-public:
-    explicit Editor(Processor& owner)
-        : AudioProcessorEditor(owner), p(owner), stack(owner),
-          morphSurface(owner, "link", "PATCH", warpUI::Diagram::bend, 4),
-          positionSurface(owner, "x", "POSITION", warpUI::Diagram::position, 1),
-          speedSurface(owner, "y", "RATE", warpUI::Diagram::speed, 2),
-          rateSurface(owner, "rateShift", "PITCH", warpUI::Diagram::transposition, 16),
-          seamSurface(owner, "seam", "SPLICE", warpUI::Diagram::seam),
-          blendSurface(owner, "blend", "BASE BLEND", warpUI::Diagram::blend),
-          smearSurface(owner, "smear", "BASE SMEAR", warpUI::Diagram::smear, 8)
-    {
-        setLookAndFeel(&look);
-        for (auto* component : std::array<Component*, 10>{&stack, &morphSurface, &positionSurface, &speedSurface,
-                  &rateSurface, &seamSurface, &blendSurface, &smearSurface, &playButton, &stopButton})
-            addAndMakeVisible(component);
-
-        strip(followMode, "follow", {"OFF", "WALK", "SKIP"}, "choose how the reader visits the sixteen sectors");
-        strip(morph, "morph", {"PATCH", "BLEND", "SMEAR"}, "swap the drawing and destination of the morph gesture");
-        strip(memory, "memory", {"1 BAR", "2 BARS", "4 BARS"}, "choose the duration recalled by keep");
-        strip(printSource, "print", {"MIX", "SPEC", "READ"}, "choose the audio recorded onto the next disc", "printTail");
-        bind(patch, "patch", {"SPECTRUM > POSITION", "TAIL > NEXT LAYER"}, "choose the control path in the deck");
-        bind(align, "align", "keep skips on the host's current sixteenth");
-        bind(tailOnly, "printTail", "print the diffusion return on its own");
-        for (size_t i = 0; i < solos.size(); ++i)
-        {
-            auto& button = solos[i];
-            button.setButtonText("S");
-            button.setTooltip("solo print " + String(i + 1));
-            button.onClick = [this, row = static_cast<int>(i + 1)]
-            {
-                p.soloLayer.store(p.soloLayer.load() == row ? 0 : row);
-                refresh();
-            };
-            addAndMakeVisible(button);
-        }
-        addButton(demoButton, "DEMO", demo, "load the demo onto the source disc");
-        addButton(captureButton, "CAPTURE", capture, "hold up to four beats of incoming sound");
-        addButton(freezeButton, "FREEZE", freeze, "freeze the selected disc into the spectrum");
-        addButton(printButton, "PRINT", print, "record the selected tap onto the next disc");
-        addButton(liveButton, "BACK TO INPUT", live, "return to live input capture");
-
-        addAndMakeVisible(keepButton);
-        keepButton.setTooltip("save and loop the most recent movement");
-        keepButton.onClick = [this] { if ((p.flags.load() & 2) == 0) p.commands.fetch_or(keep); };
-        stopButton.setButtonText("STOP REPLAY");
-        stopButton.setTooltip("release the saved motion loop");
-        stopButton.onClick = [this] { if ((p.flags.load() & 2) != 0) p.commands.fetch_or(keep); };
-        playButton.setTooltip("start or pause locally, or hold the deck while the host is playing");
-        playButton.onClick = [this]
-        {
-            if (p.hasTransport.load()) p.hostHold.store(!p.hostHold.load());
-            else p.localPlay.store(!p.localPlay.load());
-            refresh();
-        };
-
-        setSize(1280, 1006);
-        p.monitorOpen.store(true);
-        refresh();
-        startTimerHz(30);
-    }
-
-    ~Editor() override
-    {
-        stopTimer();
-        p.monitorOpen.store(false);
-        setLookAndFeel(nullptr);
-    }
-
-    void resized() override
-    {
-        stack.setBounds(0, 0, 1280, 537);
-        for (int i = 0; i < 3; ++i)
-            solos[static_cast<size_t>(i)].setBounds(106, 338 + i * 80, 25, 24);
-
-        followMode[0].setBounds(36, 130, 52, 33);
-        followMode[1].setBounds(97, 130, 63, 33);
-        followMode[2].setBounds(179, 130, 73, 33);
-        align.setBounds(262, 130, 71, 33);
-        layOut(morph, {965, 130, 255, 33});
-        patch.setBounds(965, 171, 255, 25);
-        morphSurface.setBounds(965, 222, 259, 171);
-        blendSurface.setBounds(965, 394, 119, 26);
-        smearSurface.setBounds(1090, 394, 113, 26);
-        freezeButton.setBounds(754, 328, 90, 33);
-
-        const auto reader = stationBody(0);
-        const std::array<warpUI::DiagramControl*, 4> lanes {&positionSurface, &speedSurface, &rateSurface, &seamSurface};
-        for (int i = 0; i < 4; ++i)
-            lanes[static_cast<size_t>(i)]->setBounds(reader.getX(), reader.getY() + 1 + i * 26, reader.getWidth(), 24);
-        const auto input = stationBody(1);
-        captureButton.setBounds(input.withHeight(33).withBottomY(input.getBottom()));
-        const auto write = stationBody(2);
-        layOut(printSource, {write.getX(), write.getY() + 41, write.getWidth() - 46, 31});
-        tailOnly.setBounds(write.getRight() - 43, write.getY() + 41, 43, 31);
-        printButton.setBounds(write.withHeight(33).withBottomY(write.getBottom()));
-
-        layOut(memory, {1011, 778, 226, 35});
-        keepButton.setBounds(1011, 821, 226, 34);
-        stopButton.setBounds(1011, 866, 226, 34);
-        demoButton.setBounds(37, 956, 61, 32);
-        liveButton.setBounds(116, 956, 140, 32);
-        playButton.setBounds(1083, 956, 128, 32);
-    }
-
-    void paint(Graphics& g) override
-    {
-        using namespace warpUI;
-        g.fillAll(desk);
-        g.setColour(ink);
-        g.fillRect(24, 93, 1235, 624);
-        box(g, {16, 86, 1235, 625}, fieldPaper);
-        g.setColour(Colour{0xffb7b6ac});
-        for (int y = 104; y < 537; y += 16)
-            for (int x = 25; x < 1241; x += 16) g.fillRect(x, y, 2, 2);
-        text(g, white, 29, "dvd.warp", {24, 9, 157, 43}, Justification::centredLeft, true);
-        text(g, white, 12, "PIXEL DECK", {192, 22, 126, 28});
-        text(g, white, 11, "V" + String(JucePlugin_VersionString), {1120, 21, 131, 28}, Justification::centredRight);
-        text(g, grey, 11, "FOLLOW", {38, 101, 100, 19});
-        text(g, ink, 12, "MORPH FIELD", {965, 101, 170, 19});
-        stroke(g, {706, 123}, {743, 123}, ink, 1);
-        wire(g, {{706, 150}, {743, 150}}, red, true);
-        text(g, grey, 10, "AUDIO", {752, 115, 64, 15});
-        text(g, grey, 10, "CONTROL", {752, 142, 70, 15});
-
-        const auto captured = (p.flags.load() & 1) != 0;
-        const auto row = p.shownLayer.load();
-        const auto disc = row == 0 ? String("SOURCE") : "P" + String(row);
-        const auto step = String(p.shownSlice.load() + 1).paddedLeft('0', 2);
-        const auto mode = roundToInt(parameter(p, "follow"));
-        const auto prefix = mode == 1 ? "WALK   " : mode == 2 ? "SKIP   " : "";
-        const auto readout = captured ? prefix + disc + "   " + (parameter(p, "follow") > 0 ? "STEP " : "SECTOR ")
-            + step + " / 16" : String("READY FOR INPUT");
-        box(g, {360, 130, 290, 33}, facePaper);
-        text(g, ink, 12, readout, {372, 130, 266, 33});
-
-        static constexpr std::array<const char*, 4> names {"READER", "INPUT / 4 BEATS", "WRITE HEAD", "OUT / SIGNAL TRACE"};
-        for (int i = 0; i < 4; ++i) panel(g, station(i), names[static_cast<size_t>(i)]);
-        const auto input = stationBody(1);
-        signals.paintInput(g, input.withTrimmedBottom(40), captured);
-        auto write = stationBody(2).withHeight(33);
-        const bool printing = (p.flags.load() & 4) != 0;
-
-        if (printing)
-        {
-            g.setColour(red.withAlpha(0.25f));
-            g.fillRect(write.reduced(1).withWidth(roundToInt((write.getWidth() - 2) * p.printProgress.load())));
-        }
-        for (int i = 0; i < 4; ++i)
-            stroke(g, {static_cast<float>(write.getX() + 10 + i * 4), static_cast<float>(write.getY() + 21)},
-                      {static_cast<float>(write.getX() + 17 + i * 4), static_cast<float>(write.getY() + 11)},
-                      printing ? red : ink, 1);
-        text(g, ink, 11, printing ? "WRITING  " + String(roundToInt(p.printProgress.load() * 100)) + "%"
-                                 : String("PRINT TAP"), write.withTrimmedLeft(38));
-        signals.paintOut(g, stationBody(3));
-
-        g.setColour(ink);
-        g.fillRect(24, 733, 1234, 216);
-        panel(g, {16, 725, 1235, 218}, "MOTION BUFFER", motionTrace.kept
-              ? (p.playing.load() ? "LOOP PLAYING" : "LOOP HELD") : "BUFFER LIVE");
-        drawMotion(g, {35, 786, 940, 126}, motionTrace, 1 << roundToInt(parameter(p, "memory")), p.playing.load());
-        text(g, grey, 10, "LOOP LENGTH", {1011, 756, 178, 20});
-        text(g, red, 11, "KEEP LOOP / " + memory[static_cast<size_t>(
-                      roundToInt(parameter(p, "memory")))].getButtonText(), {582, 751, 377, 23},
-             Justification::centred);
-        text(g, grey, 10, "TAKE OVER PER LANE", {1011, 902, 220, 22});
-        for (int i = 0; i <= 4; ++i)
-            text(g, grey, 10, String(i - 4), {207 + i * 190, 913, 29, 19});
-        text(g, white, 11, hint(), {270, 956, 800, 32});
-        text(g, white, 11, p.hasTransport.load() ? "HOST" : "LOCAL", {1213, 956, 38, 32},
-             Justification::centredRight);
-    }
-
-private:
-    using State = AudioProcessorValueTreeState;
-
-    static Rectangle<int> station(int index)
-    {
-        static constexpr std::array<int, 4> starts {36, 388, 636, 868};
-        static constexpr std::array<int, 4> widths {332, 228, 212, 368};
-        const auto i = static_cast<size_t>(index);
-        return {starts[i], 537, widths[i], 161};
-    }
-    static Rectangle<int> stationBody(int index)
-    {
-        return station(index).reduced(15, 0).withTrimmedTop(36).withTrimmedBottom(14);
-    }
-    static void panel(Graphics& g, Rectangle<int> bounds, const String& title, const String& detail = {})
-    {
-        using namespace warpUI;
-        box(g, bounds, title == "MOTION BUFFER" ? fieldPaper : facePaper);
-        auto header = bounds.reduced(1).removeFromTop(26);
-        g.setColour(ink);
-        g.fillRect(header);
-        text(g, white, 11, title, header.reduced(8, 0));
-        text(g, white, 10, detail, header.reduced(8, 0), Justification::centredRight);
-    }
-    static void setParameter(State& state, const char* id, float actual)
-    {
-        auto* param = state.getParameter(id);
-        param->beginChangeGesture();
-        param->setValueNotifyingHost(param->convertTo0to1(actual));
-        param->endChangeGesture();
-    }
-    static void layOut(std::array<TextButton, 3>& buttons, Rectangle<int> area)
-    {
-        const auto width = (area.getWidth() - 10) / 3;
-        for (auto& button : buttons)
-        {
-            button.setBounds(area.removeFromLeft(width));
-            area.removeFromLeft(5);
-        }
-    }
-    void strip(std::array<TextButton, 3>& buttons, const char* id, std::array<const char*, 3> labels,
-               const String& tooltip, const char* clear = nullptr)
-    {
-        for (size_t i = 0; i < buttons.size(); ++i)
-        {
-            auto& button = buttons[i];
-            button.setButtonText(labels[i]);
-            button.setTooltip(tooltip);
-            button.onClick = [this, id, i, clear]
-            {
-                setParameter(p.state, id, static_cast<float>(i));
-                if (clear != nullptr) setParameter(p.state, clear, 0);
-                refresh();
-            };
-            addAndMakeVisible(button);
-        }
-    }
-    void bind(ComboBox& control, const String& id, const StringArray& entries, const String& tooltip)
-    {
-        control.addItemList(entries, 1);
-        control.setTooltip(tooltip);
-        control.setColour(ComboBox::textColourId, warpUI::ink);
-        addAndMakeVisible(control);
-        patchAttachment = std::make_unique<State::ComboBoxAttachment>(p.state, id, control);
-    }
-    void bind(TextButton& button, const String& id, const String& tooltip)
-    {
-        button.setTooltip(tooltip);
-        button.setClickingTogglesState(true);
-        addAndMakeVisible(button);
-        toggles.push_back(std::make_unique<State::ButtonAttachment>(p.state, id, button));
-    }
-    void addButton(TextButton& button, const String& title, unsigned command, const String& tooltip)
-    {
-        button.setButtonText(title);
-        button.setTooltip(tooltip);
-        button.onClick = [this, command] { p.commands.fetch_or(command); };
-        addAndMakeVisible(button);
-    }
-
-    String hint()
-    {
-        for (auto* child = getComponentAt(getMouseXYRelative()); child != nullptr && child != this;
-             child = child->getParentComponent())
-            if (auto* tip = dynamic_cast<SettableTooltipClient*>(child))
-                if (tip->getTooltip().isNotEmpty()) return tip->getTooltip();
-        return {};
-    }
-
-    void refresh()
-    {
-        const auto stateFlags = p.flags.load();
-        const bool captured = (stateFlags & 1) != 0;
-        const bool printing = (stateFlags & 4) != 0;
-        const bool kept = (stateFlags & 2) != 0;
-        const bool host = p.hasTransport.load();
-        const bool paused = host ? p.hostHold.load() : !p.localPlay.load();
-        playButton.setButtonText(host ? (paused ? "FOLLOW HOST" : "HOLD DECK") : (paused ? "PLAY" : "PAUSE"));
-        playButton.setToggleState(!paused && p.playing.load(), dontSendNotification);
-        const int follow = roundToInt(warpUI::parameter(p, "follow"));
-        const int mode = roundToInt(warpUI::parameter(p, "morph"));
-        const auto show = [](std::array<TextButton, 3>& controls, int active)
-        {
-            for (size_t i = 0; i < controls.size(); ++i)
-                controls[i].setToggleState(static_cast<int>(i) == active, dontSendNotification);
-        };
-        show(followMode, follow);
-        show(morph, mode);
-        show(memory, roundToInt(warpUI::parameter(p, "memory")));
-        show(printSource, tailOnly.getToggleState() ? -1 : roundToInt(warpUI::parameter(p, "print")));
-        const int solo = p.soloLayer.load();
-        for (size_t i = 0; i < solos.size(); ++i)
-        {
-            solos[i].setVisible(captured && static_cast<int>(i) < (stateFlags >> 3));
-            solos[i].setToggleState(solo == static_cast<int>(i + 1), dontSendNotification);
-        }
-        align.setEnabled(follow == 2);
-        for (auto& button : printSource) button.setEnabled(!printing);
-        tailOnly.setEnabled(!printing);
-        patch.setEnabled(mode == 0);
-        captureButton.setEnabled(!captured);
-        captureButton.setButtonText(captured ? "SOURCE HELD" : "CAPTURE");
-        freezeButton.setEnabled(captured);
-        freezeButton.setToggleState(captured && p.frozenSpectrum.load(), dontSendNotification);
-        captureButton.setToggleState(!captured, dontSendNotification);
-        printButton.setEnabled(captured);
-        printButton.setToggleState(printing, dontSendNotification);
-        printButton.setButtonText(printing ? "FINISH PRINT" : "PRINT");
-        keepButton.setEnabled(!kept);
-        keepButton.setToggleState(kept, dontSendNotification);
-        keepButton.setButtonText(kept ? "LOOP KEPT" : "KEEP LAST " + memory[static_cast<size_t>(
-                                 roundToInt(warpUI::parameter(p, "memory")))].getButtonText());
-        stopButton.setEnabled(kept);
-        blendSurface.setEnabled(mode != 1);
-        smearSurface.setEnabled(mode != 2);
-    }
-
-    void timerCallback() override
-    {
-        signals.tick(p);
-        {
-            const auto read = p.motionQueue.read(p.motionQueue.getNumReady());
-            if (read.blockSize2 > 0)
-                motionTrace = p.motionFrames[static_cast<size_t>(read.startIndex2 + read.blockSize2 - 1)];
-            else if (read.blockSize1 > 0)
-                motionTrace = p.motionFrames[static_cast<size_t>(read.startIndex1 + read.blockSize1 - 1)];
-        }
-        refresh();
-        stack.tick();
-        repaint();
-    }
+    struct Column { std::array<float, 32> level {}, heat {}; };
+    static constexpr int history = 92, bands = 28;
 
     Processor& p;
-    warpUI::Look look;
-    warpUI::StackView stack;
-    warpUI::DiagramControl morphSurface, positionSurface, speedSurface, rateSurface, seamSurface, blendSurface, smearSurface;
-    warpUI::SignalDisplay signals;
-    MotionTrace motionTrace;
-    ComboBox patch;
-    std::array<TextButton, 3> followMode, printSource, memory, morph, solos;
-    TextButton align{"ALIGN"}, tailOnly{"TAIL"};
-    TextButton demoButton, captureButton, freezeButton, keepButton, printButton, liveButton, playButton, stopButton;
-    std::unique_ptr<State::ComboBoxAttachment> patchAttachment;
-    std::vector<std::unique_ptr<State::ButtonAttachment>> toggles;
+    warpUI::Canvas cv;
+    warpUI::ParamGesture gesture, yGesture {p};
+    std::vector<warpUI::Region> regions;
+    int hover = 0, dragId = 0, frameCount = 0, tailFlash = 0, column = 0;
+    unsigned lastTail = 0;
+    Point<float> dragStart;
+    float dragValue = 0, spin = 0, trackScroll = 0;
+    std::array<std::array<float, 24>, 9> ridges {};
+    size_t ridgeHead = 0;
+    std::array<Point<float>, 48> trail {};
+    size_t trailHead = 0;
+    std::array<Column, history> waterfall {};
+    std::array<float, 2> peaks {};
+    std::array<float, 128> trace {};
+    dsp::FFT fft {MonitorFrame::fftOrder};
+    std::array<float, MonitorFrame::size * 2> spectrum {}, difference {};
 };

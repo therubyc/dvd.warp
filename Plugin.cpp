@@ -27,7 +27,17 @@ AudioProcessorValueTreeState::ParameterLayout layout()
         std::make_unique<AudioParameterBool>(ParameterID{"printTail", 1}, "Print Tail Only", false),
         std::make_unique<Float>(ParameterID{"rateShift", 1}, "Live Rate (semitones)",
                                 NormalisableRange<float>{-24.0f, 24.0f, 0.1f}, 0.0f),
-        std::make_unique<Choice>(ParameterID{"morph", 1}, "Morph Mode", StringArray{"Patch", "Blend", "Smear"}, 0)
+        std::make_unique<Choice>(ParameterID{"morph", 1}, "Morph Mode", StringArray{"Patch", "Blend", "Smear"}, 0),
+        // 0.5 morph: X moves every machine along its own depth, Y picks the generation the reader plays.
+        std::make_unique<Float>(ParameterID{"morphX", 2}, "Morph X", 0.0f, 1.0f, 0.0f),
+        std::make_unique<Float>(ParameterID{"morphY", 2}, "Morph Y", 0.0f, 1.0f, 0.0f),
+        std::make_unique<Float>(ParameterID{"dPos", 2}, "Morph Depth Position", -1.0f, 1.0f, 0.30f),
+        std::make_unique<Float>(ParameterID{"dRate", 2}, "Morph Depth Rate", -1.0f, 1.0f, -0.30f),
+        std::make_unique<Float>(ParameterID{"dPitch", 2}, "Morph Depth Pitch", -1.0f, 1.0f, 0.25f),
+        std::make_unique<Float>(ParameterID{"dSplice", 2}, "Morph Depth Splice", -1.0f, 1.0f, 0.45f),
+        std::make_unique<Float>(ParameterID{"dFreeze", 2}, "Morph Depth Patch", -1.0f, 1.0f, 0.40f),
+        std::make_unique<Float>(ParameterID{"dBlend", 2}, "Morph Depth Blend", -1.0f, 1.0f, 0.40f),
+        std::make_unique<Float>(ParameterID{"dSmear", 2}, "Morph Depth Smear", -1.0f, 1.0f, 0.60f)
     };
 }
 
@@ -119,9 +129,26 @@ public:
                     1 << roundToInt(values[7]->load()), freezeLayer.load(), axes[3],
                     values[10]->load() > 0.5f, values[11]->load() > 0.5f, axes[4],
                     roundToInt(values[13]->load())};
+        // Morph X offsets every base value by its own depth. The old morph mode is fixed to Patch.
+        const auto mx = values[14]->load();
+        const auto morphed = [&]
+        {
+            c.pad.x = jlimit(0.0f, 1.0f, c.pad.x + values[16]->load() * mx);
+            c.pad.y = jlimit(0.0f, 1.0f, c.pad.y + values[17]->load() * mx);
+            c.rateShift = jlimit(-24.0f, 24.0f, c.rateShift + values[18]->load() * mx * 48.0f);
+            c.link = jlimit(0.0f, 1.0f, c.link + values[20]->load() * mx);
+            c.smear = jlimit(0.0f, 1.0f, c.smear + values[22]->load() * mx);
+        };
+        c.seam = jlimit(0.0f, 48.0f, c.seam + values[19]->load() * mx * 48.0f);
+        c.blend = jlimit(0.0f, 1.0f, c.blend + values[21]->load() * mx);
+        c.morphMode = 0;
+        morphed();
         const auto queued = commands.exchange(0);
         if (queued & (demo | live)) soloLayer.store(0);
-        c.solo = soloLayer.load();
+        // An S button wins. Otherwise morph Y walks from the source to the newest print.
+        c.solo = soloLayer.load() > 0 ? soloLayer.load()
+                                       : roundToInt(values[15]->load() * static_cast<float>(machine.count));
+        shownSolo.store(c.solo);
         machine.trigger(queued, c, bpm);
         if (queued & (demo | live)) freezeLayer.store(0);
         const auto requestedPhase = manualPosition.exchange(-1.0f);
@@ -153,6 +180,7 @@ public:
                         c.link = axes[2];
                         c.smear = axes[3];
                         c.rateShift = axes[4];
+                        morphed();
                     }
                 }
                 if (event.isNoteOn())
@@ -256,7 +284,7 @@ public:
     std::atomic<unsigned> freezeEvent {0}, tailEvent {0};
     std::atomic<bool> localPlay {false}, hostHold {false}, hasTransport {false}, playing {false};
     std::atomic<int> flags {0}, shownLayer {0}, shownSlice {0};
-    std::atomic<int> freezeLayer {0}, soloLayer {0};
+    std::atomic<int> freezeLayer {0}, soloLayer {0}, shownSolo {0};
     std::array<std::array<std::atomic<float>, 16>, 3> discBends {};
     std::atomic<bool> monitorOpen {false};
     std::array<MonitorFrame, 64> monitorFrames {};
@@ -265,9 +293,10 @@ public:
     AbstractFifo motionQueue {static_cast<int>(motionFrames.size())};
 
 private:
-    static constexpr std::array<const char*, 14> ids {"x", "y", "link", "blend", "seam", "follow",
+    static constexpr std::array<const char*, 23> ids {"x", "y", "link", "blend", "seam", "follow",
                                                      "print", "memory", "align", "smear", "patch", "printTail",
-                                                     "rateShift", "morph"};
+                                                     "rateShift", "morph", "morphX", "morphY", "dPos", "dRate",
+                                                     "dPitch", "dSplice", "dFreeze", "dBlend", "dSmear"};
     static constexpr std::array<size_t, 5> midiParameters {0, 1, 2, 9, 12};
     std::array<std::atomic<float>*, ids.size()> values {};
     std::array<float, 5> midiValues {}, previousHost {};

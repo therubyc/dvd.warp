@@ -192,11 +192,32 @@ const std::array<MachineInfo, 7> machines {{
     {"SMEAR", "SMR", "smear", "dSmear", 8, pal::mag, "SMEAR: each cut leaves echoes that drift away and dissolve"},
 }};
 
+const std::array<MachineInfo, 6> reelKnobs {{
+    {"GENE SIZE", "GENE", "rGene", "drGene", 0, pal::ink, "GENE SIZE: how long each played piece of the splice is. small = grains, full = the whole splice"},
+    {"SLIDE", "SLID", "rSlide", "drSlide", 0, pal::ink, "SLIDE: where in the splice the genes start"},
+    {"VARI-SPEED", "SPED", "rSpeed", "drSpeed", 0, pal::ink, "VARI-SPEED: tape speed and pitch together. left of centre plays backwards"},
+    {"MORPH", "MRPH", "rMorph", "drMorph", 0, pal::mag, "MORPH: gaps between genes, then overlap, then a dense cloud with scattered pitch"},
+    {"ORGANIZE", "ORG", "rOrg", "drOrg", 0, pal::cyan, "ORGANIZE: which splice of the reel is playing"},
+    {"SOS", "SOS", "rSos", "drSos", 0, pal::red, "SOS: sound on sound. right = only the reel, left = the live input plays and records over it"},
+}};
+const std::array<MachineInfo, 3> stretchKnobs {{
+    {"STRETCH", "STR", "sFactor", "dsFactor", 0, pal::ink, "STRETCH: how slowly the read head crawls through the tape. right = up to 64 times slower"},
+    {"WINDOW", "WIN", "sWindow", "dsWindow", 0, pal::ink, "WINDOW: how long each smeared moment is. short = grainy, long = a still surface"},
+    {"SPREAD", "SPRD", "sSpread", "dsSpread", 0, pal::cyan, "SPREAD: how different left and right are. right = wide and floating"},
+}};
+const std::array<MachineInfo, 3> overviewKnobs {{
+    {"WARP", "WARP", nullptr, "amWarp", 0, pal::red, "WARP: how much morph moves the warp machine"},
+    {"REEL", "REEL", nullptr, "amReel", 0, pal::green, "REEL: how much morph moves the reel"},
+    {"STRETCH", "STRC", nullptr, "amStretch", 0, pal::cyan, "STRETCH: how much morph moves the stretch"},
+}};
+
 enum Id
 {
     none = 0, follow0 = 1, alignB = 4, captureB, demoB, liveB, playB, freezeB, printB, printSrc, patchB,
     discArea, tag0, solo1 = tag0 + 4, tile0 = solo1 + 3, lane0 = tile0 + 7, laser = lane0 + 7, pad, keepB,
-    mem0, stopB = mem0 + 3, readerObj, freezeObj, blendObj, smearObj, outObj
+    mem0, stopB = mem0 + 3, readerObj, freezeObj, blendObj, smearObj, outObj,
+    page0, recB = page0 + 4, spliceB, clearB, eraseB, holdB, reelIn0, stretchIn0 = reelIn0 + 6,
+    level0 = stretchIn0 + 6, open0 = level0 + 3, reelObj = open0 + 3
 };
 
 struct Region
@@ -228,8 +249,10 @@ public:
         cv.clear();
         drawDesk();
         drawTopBar();
-        drawDeck();
-        drawMachines();
+        if (page == 0) drawOverview();
+        else if (page == 2) drawReel();
+        else if (page == 3) drawStretch();
+        else { drawDeck(); drawMachines(); }
         drawMorph();
         drawStatus();
         cv.present(g);
@@ -240,7 +263,7 @@ public:
         const auto* r = hit(e.position);
         hover = r != nullptr ? r->id : 0;
         const bool lane = hover >= warpUI::lane0 && hover < warpUI::lane0 + 7;
-        const bool tile = hover >= warpUI::tile0 && hover < warpUI::tile0 + 7;
+        const bool tile = (hover >= warpUI::tile0 && hover < warpUI::tile0 + 7) || (hover >= warpUI::level0 && hover < warpUI::level0 + 3);
         setMouseCursor(hover == warpUI::laser ? MouseCursor::LeftRightResizeCursor
                        : lane ? MouseCursor::UpDownResizeCursor
                        : hover == warpUI::pad ? MouseCursor::CrosshairCursor
@@ -291,15 +314,30 @@ public:
         else if (id == keepB) { if ((flags & 2) == 0) p.commands.fetch_or(keep); }
         else if (id == stopB) { if ((flags & 2) != 0) p.commands.fetch_or(keep); }
         else if (id >= mem0 && id < mem0 + 3) setChoice("memory", static_cast<float>(id - mem0));
+        else if (id >= page0 && id < page0 + 4) page = id - page0;
+        else if (id >= open0 && id < open0 + 3) page = id - open0 + 1;
+        else if (id == recB) p.commands.fetch_or(reelRec);
+        else if (id == spliceB) p.commands.fetch_or(reelSplice);
+        else if (id == clearB) p.commands.fetch_or(reelClear);
+        else if (id == eraseB) p.commands.fetch_or(reelErase);
+        else if (id == holdB) setChoice("sHold", param("sHold") > 0.5f ? 0 : 1);
+        else if (id >= reelIn0 && id < reelIn0 + 6) setChoice("reelIn", static_cast<float>(id - reelIn0));
+        else if (id >= stretchIn0 && id < stretchIn0 + 6) setChoice("stretchIn", static_cast<float>(id - stretchIn0));
+        else if (id >= level0 && id < level0 + 3)
+        {
+            static const std::array<const char*, 3> lv {"lvWarp", "lvReel", "lvStretch"};
+            gesture.begin(lv[static_cast<size_t>(id - level0)]);
+            dragId = id; dragStart = q; dragValue = gesture.get();
+        }
         else if (id >= tile0 && id < tile0 + 7)
         {
-            const auto& m = machines[static_cast<size_t>(id - tile0)];
+            const auto& m = knob(static_cast<size_t>(id - tile0));
             gesture.begin(m.base, m.midi);
             dragId = id; dragStart = q; dragValue = gesture.get();
         }
         else if (id >= lane0 && id < lane0 + 7)
         {
-            gesture.begin(machines[static_cast<size_t>(id - lane0)].depth);
+            gesture.begin(knob(static_cast<size_t>(id - lane0)).depth);
             dragId = id; dragStart = q; dragValue = gesture.get();
         }
         else if (id == laser || id == pad)
@@ -322,7 +360,9 @@ public:
     {
         using namespace warpUI;
         const auto q = grid(e.position);
-        if (dragId >= tile0 && dragId < tile0 + 7)
+        if (dragId >= level0 && dragId < level0 + 3)
+            gesture.set(dragValue + (dragStart.y - q.y) / 40.0f);
+        else if (dragId >= tile0 && dragId < tile0 + 7)
             gesture.set(dragValue + ((q.x - dragStart.x) - (q.y - dragStart.y)) / 2.0f / (84 * 1.2f));
         else if (dragId >= lane0 && dragId < lane0 + 7)
             gesture.set(dragValue + (dragStart.y - q.y) / 80.0f);
@@ -362,8 +402,8 @@ public:
         const auto* r = hit(e.position);
         if (r == nullptr) return;
         const char* id = nullptr;
-        if (r->id >= tile0 && r->id < tile0 + 7) id = machines[static_cast<size_t>(r->id - tile0)].base;
-        if (r->id >= lane0 && r->id < lane0 + 7) id = machines[static_cast<size_t>(r->id - lane0)].depth;
+        if (r->id >= tile0 && r->id < tile0 + 7) id = knob(static_cast<size_t>(r->id - tile0)).base;
+        if (r->id >= lane0 && r->id < lane0 + 7) id = knob(static_cast<size_t>(r->id - lane0)).depth;
         if (id == nullptr) return;
         if (auto* param = p.state.getParameter(id))
         {
@@ -393,9 +433,23 @@ private:
         prm->setValueNotifyingHost(prm->convertTo0to1(actual));
         prm->endChangeGesture();
     }
-    float baseOf(size_t i) const { return norm(warpUI::machines[i].base); }
-    float depthOf(size_t i) const { return param(warpUI::machines[i].depth); }
-    float eff(size_t i) const { return jlimit(0.0f, 1.0f, baseOf(i) + depthOf(i) * param("morphX")); }
+    // the knobs of the page on screen: warp machines, reel, stretch, or the machines themselves on the overview
+    size_t knobCount() const { return page == 1 ? 7 : page == 2 ? 6 : 3; }
+    const warpUI::MachineInfo& knob(size_t i) const
+    {
+        using namespace warpUI;
+        if (page == 2) return reelKnobs[std::min<size_t>(i, 5)];
+        if (page == 3) return stretchKnobs[std::min<size_t>(i, 2)];
+        if (page == 0) return overviewKnobs[std::min<size_t>(i, 2)];
+        return machines[std::min<size_t>(i, 6)];
+    }
+    float baseOf(size_t i) const { return knob(i).base != nullptr ? norm(knob(i).base) : 0.0f; }
+    float depthOf(size_t i) const { return param(knob(i).depth); }
+    float eff(size_t i) const
+    {
+        static const std::array<const char*, 4> amounts {"amWarp", "amWarp", "amReel", "amStretch"};
+        return jlimit(0.0f, 1.0f, baseOf(i) + depthOf(i) * p.shownMorphX.load() * (page == 0 ? 1.0f : param(amounts[static_cast<size_t>(page)])));
+    }
     String fmt(size_t i) const
     {
         const auto v = eff(i);
@@ -712,9 +766,11 @@ private:
         cv.rect(x, y, w, h, pal::white);
         cv.frame(x, y, w, h, hovered(id) || dragId == id ? pal::red : pal::ink);
         const auto v = eff(i);
-        cv.text(machines[i].name, x + 3.0f, y + 7.5f, 9, pal::ink);
-        cv.text(fmt(i), x + w - 3.0f, y + 7.5f, 10, v > 0.75f ? pal::red : pal::ink, false, 2);
-        art(i, x + 4, y + 11, w - 8, h - 22, v);
+        cv.text(knob(i).name, x + 3.0f, y + 7.5f, 9, pal::ink);
+        cv.text(page == 1 ? fmt(i) : pageFmt(i), x + w - 3.0f, y + 7.5f, 10, v > 0.75f ? pal::red : pal::ink, false, 2);
+        if (page == 1) art(i, x + 4, y + 11, w - 8, h - 22, v);
+        else if (page == 2) reelArt(i, x + 4, y + 11, w - 8, h - 22, v);
+        else stretchArt(i, x + 4, y + 11, w - 8, h - 22, v);
         const int my = y + h - 7, mx = x + 4, mw = w - 8;
         cv.line(mx, my, mx + mw, my, pal::lg);
         cv.line(mx, my + 1, mx + mw, my + 1, pal::lg);
@@ -729,7 +785,526 @@ private:
         cv.rect(mx, my, std::max(0, vx - mx), 2, pal::ink);
         cv.rect(vx - 1, my - 2, 3, 6, pal::red);
         cv.rect(bx, my - 2, 1, 6, pal::ink);
-        reg(x, y, w, h, id, String(machines[i].help) + ". drag to set where it starts, double click resets");
+        reg(x, y, w, h, id, String(knob(i).help) + ". drag to set where it starts, double click resets");
+    }
+
+    // ---------- 0.6 pages ----------
+    float warpEff(size_t i) const
+    {
+        const auto& m = warpUI::machines[i];
+        return jlimit(0.0f, 1.0f, norm(m.base) + param(m.depth) * p.shownMorphX.load() * param("amWarp"));
+    }
+    String pageFmt(size_t i) const
+    {
+        const auto v = eff(i);
+        if (page == 2)
+        {
+            if (i == 2) { const auto r = (v - 0.5f) * 4; return (r < 0 ? "-" : "") + String(std::abs(r), 2) + "x"; }
+            if (i == 4) return "SPL " + String(p.reel.splice(v) + 1).paddedLeft('0', 2);
+            return String(roundToInt(v * 100)) + "%";
+        }
+        if (i == 0) return String(std::pow(2.0f, v * 6.0f), 1) + "x";
+        if (i == 1) return String(roundToInt(p.stretch.seconds(v) * 1000)) + " MS";
+        return String(roundToInt(v * 100)) + "%";
+    }
+
+    void cable(float x0, float y0, float x1, float y1, uint32_t c, int dash = 0, bool thick = false)
+    {
+        const auto sag = std::abs(x1 - x0) * 0.1f + 6;
+        float px = x0, py = y0;
+        for (int k = 1; k <= 24; ++k)
+        {
+            const auto t = k / 24.0f, u = 1 - t;
+            const auto cx0 = x0 + (x1 - x0) * 0.45f, cx1 = x1 - (x1 - x0) * 0.45f;
+            const auto x = u * u * u * x0 + 3 * u * u * t * cx0 + 3 * u * t * t * cx1 + t * t * t * x1;
+            const auto y = u * u * u * y0 + 3 * u * u * t * (y0 + sag) + 3 * u * t * t * (y1 + sag) + t * t * t * y1;
+            cv.line(px, py, x, y, c, dash);
+            if (thick) cv.line(px, py + 1, x, y + 1, c, dash);
+            px = x; py = y;
+        }
+    }
+    void jack(int x, int y, bool on)
+    {
+        using namespace warpUI;
+        cv.rect(x - 2, y - 2, 5, 5, pal::ink);
+        cv.p(x, y, on ? pal::red : pal::grey);
+    }
+    void screw(int x, int y)
+    {
+        using namespace warpUI;
+        cv.circ(x, y, 2, pal::ink, false);
+        cv.p(x - 1, y, pal::ink); cv.p(x + 1, y, pal::ink); cv.p(x, y, pal::ink);
+    }
+    void module(int x, int y, int w, int h, const String& name, int openId, int levelId, const char* level, const String& help)
+    {
+        using namespace warpUI;
+        cv.rect(x + 3, y + 3, w, h, pal::ink);
+        cv.rect(x, y, w, h, pal::win);
+        for (int j = y + 1; j < y + h - 1; j += 3) for (int i = x + 1; i < x + w - 1; ++i) cv.sh(i, j, 0.12f, pal::ink);
+        cv.frame(x, y, w, h, hovered(openId) ? pal::red : pal::ink);
+        screw(x + 5, y + 5); screw(x + w - 6, y + 5); screw(x + 5, y + h - 6); screw(x + w - 6, y + h - 6);
+        cv.rect(x + 11, y + 2, w - 22, 9, pal::red);
+        cv.frame(x + 11, y + 2, w - 22, 9, pal::ink);
+        cv.text(name, x + 14.0f, y + 8.6f, 11, pal::white, true);
+        cv.text(String::fromUTF8("OPEN ▸"), x + w - 14.0f, y + 8.4f, 8, pal::white, false, 2);
+        reg(x, y, w, 12, openId, help + ". click the title to open it");
+        // level fader on the right edge
+        const int fx = x + w - 10, fy = y + 16, fh = h - 26;
+        const auto v = param(level);
+        cv.rect(fx, fy, 4, fh, pal::ink);
+        const int ky = fy + fh - 1 - static_cast<int>(v * (fh - 1));
+        cv.rect(fx - 2, ky - 1, 8, 3, v > 0.001f ? pal::red : pal::white);
+        cv.frame(fx - 2, ky - 1, 8, 3, pal::ink);
+        reg(fx - 3, fy - 2, 10, fh + 4, levelId, name + " level into OUT: drag up or down. at the bottom it is silent but can still feed others");
+    }
+    void inputChips(int x, int y, int w, int first, const char* paramId, const std::array<const char*, 6>& names, int prints, const String& who)
+    {
+        using namespace warpUI;
+        const int sel = roundToInt(param(paramId));
+        const int cw = w / 6;
+        for (int k = 0; k < 6; ++k)
+        {
+            const bool off = k >= 2 && k <= 4 && k - 1 > prints;
+            const bool on = sel == k;
+            cv.rect(x + k * cw, y, cw - 1, 8, on ? pal::red : off ? pal::well : pal::white);
+            cv.frame(x + k * cw, y, cw - 1, 8, hovered(first + k) ? pal::red : pal::ink);
+            cv.text(names[static_cast<size_t>(k)], x + k * cw + (cw - 1) / 2.0f, y + 6.2f, 7, on ? pal::white : off ? pal::grey : pal::ink, false, 1);
+            reg(x + k * cw, y, cw - 1, 8, first + k, who + " input: " + names[static_cast<size_t>(k)]
+                + (k >= 2 && k <= 4 ? " (a warp print used as its own sound)" : ""));
+        }
+    }
+    void reelWheel(int cx, int cy, int r, float pack, float rot)
+    {
+        using namespace warpUI;
+        for (int y = -r; y <= r; ++y)
+            for (int x = -r; x <= r; ++x)
+            {
+                const auto d = std::hypot(static_cast<float>(x), static_cast<float>(y));
+                if (d > r) continue;
+                const auto a = std::atan2(static_cast<float>(y), static_cast<float>(x)) + rot;
+                if (d > r - 1.5f) cv.p(cx + x, cy + y, pal::ink);
+                else if (d < r * 0.2f) cv.p(cx + x, cy + y, d < r * 0.08f ? pal::well : pal::ink);
+                else if (d < r * (0.25f + pack * 0.7f)) { cv.p(cx + x, cy + y, pal::dg); cv.sh(cx + x, cy + y, 0.5f + 0.2f * std::sin(d * 2), pal::ink); }
+                else
+                {
+                    cv.p(cx + x, cy + y, pal::win);
+                    const bool hole = std::cos(3 * a) > 0.55f && d > r * 0.3f && d < r * 0.85f;
+                    if (hole) cv.p(cx + x, cy + y, pal::white); else cv.sh(cx + x, cy + y, 0.15f, pal::ink);
+                }
+            }
+    }
+    void speaker(int x, int y, int w, int h)
+    {
+        using namespace warpUI;
+        cv.rect(x + 3, y + 3, w, h, pal::ink);
+        cv.rect(x, y, w, h, pal::dg);
+        cv.frame(x, y, w, h, hovered(outObj) ? pal::red : pal::ink);
+        cv.rect(x + 4, y + 4, w - 8, 9, pal::ink);
+        cv.text("OUT", x + 7.0f, y + 10.6f, 9, pal::white);
+        const auto lvl = std::min(1.0f, outLevel * 3);
+        const int cx = x + w / 2;
+        auto cone = [&](int cy, int r)
+        {
+            for (int yy = -r; yy <= r; ++yy)
+                for (int xx = -r; xx <= r; ++xx)
+                {
+                    const auto d = std::hypot(static_cast<float>(xx), static_cast<float>(yy)) / r;
+                    if (d > 1) continue;
+                    cv.p(cx + xx, cy + yy, pal::lg);
+                    cv.sh(cx + xx, cy + yy, d > 0.92f ? 1.0f : d < 0.22f ? 0.9f : 0.35f + 0.25f * std::sin(d * 18 - spin * 8 * lvl), pal::ink);
+                }
+        };
+        cone(y + 22 + (h - 40) / 3, std::min(w / 2 - 6, 30));
+        cone(y + h - 26, 12);
+        reg(x, y, w, h, outObj, "OUT: everything lands here. each module's fader sets how much");
+    }
+
+    void drawOverview()
+    {
+        using namespace warpUI;
+        const auto flags = p.flags.load();
+        const bool captured = (flags & 1) != 0;
+        const int prints = captured ? flags >> 3 : 0;
+        windowBox(6, 26, 624, 272, "OVERVIEW", "connect sounds and machines · or just warp");
+        measuring(10, 40, 616, 254);
+        cv.text("SOUNDS = discs", 18, 50, 8, pal::dg);
+        cv.text("MACHINES = modules", 132, 50, 8, pal::dg);
+        // sounds
+        disc(56, 76, 38, 10, spin, 0, true, pal::ink, captured ? 0 : 2, 0.0f, 0);
+        cv.rect(20, 92, 72, 9, pal::ink);
+        cv.text("IN · HOST", 56, 98.6f, 8, pal::white, false, 1);
+        static const std::array<uint32_t, 3> types {pal::green, pal::cyan, pal::mag};
+        for (int k = 1; k <= 3; ++k)
+        {
+            const int cy = 118 + k * 42;
+            const bool there = k <= prints;
+            disc(56, cy, 30, 7, spin * 0.5f, static_cast<float>(k), false, types[static_cast<size_t>(k - 1)], there ? 1 : 2, 0.0f, 0);
+            cv.rect(26, cy + 11, 60, 9, there ? pal::white : pal::well);
+            cv.frame(26, cy + 11, 60, 9, pal::ink);
+            cv.text("P" + String(k) + " · SOLO", 56, cy + 17.6f, 8, there ? pal::ink : pal::grey, false, 1);
+        }
+        cv.text("prints from warp", 56, 300 - 10, 8, pal::dg, false, 1);
+        // WARP module
+        const int wx = 132, wy = 58, ww = 172, wh = 112;
+        module(wx, wy, ww, wh, "WARP", open0, level0, "lvWarp", "WARP: source, three generations, the reader");
+        cv.rect(wx + 6, wy + 15, ww - 22, wh - 21, pal::white);
+        cv.frame(wx + 6, wy + 15, ww - 22, wh - 21, pal::ink);
+        disc(wx + 40, wy + 34, 30, 7, spin, 0, true, pal::ink, captured ? 0 : 2, p.readPosition.load(), 0);
+        for (int k = 1; k <= 3; ++k)
+            disc(wx + 40, wy + 48 + k * 12, 26, 5, spin * 0.5f, static_cast<float>(k), p.shownLayer.load() == k,
+                 types[static_cast<size_t>(k - 1)], k <= prints ? 1 : 2, p.readPosition.load(), 0);
+        for (size_t i = 0; i < 7; ++i)
+        {
+            const int yy = wy + 20 + static_cast<int>(i) * 12;
+            cv.text(machines[i].lane, wx + 76.0f, yy + 5.0f, 7, pal::ink);
+            const auto v = warpEff(i);
+            for (int xx = 0; xx < 40; ++xx) cv.sh(wx + 102 + xx, yy + 1, xx / 40.0f < v ? 0.8f : 0.15f, pal::ink);
+            cv.rect(wx + 102 + static_cast<int>(v * 39), yy, 2, 6, pal::red);
+        }
+        jack(wx - 1, wy + 30, true);
+        jack(wx + ww, wy + 56, param("lvWarp") > 0.001f);
+        for (int k = 1; k <= 3; ++k) jack(wx + ww, wy + 66 + k * 10, k <= prints);
+        // REEL module
+        const int rx = 350, ry = 58, rw = 146, rh = 104;
+        module(rx, ry, rw, rh, "REEL", open0 + 1, level0 + 1, "lvReel", "REEL: cut a sound into splices and replay them as genes");
+        cv.rect(rx + 6, ry + 15, rw - 22, rh - 33, pal::white);
+        cv.frame(rx + 6, ry + 15, rw - 22, rh - 33, pal::ink);
+        {
+            const auto& reel = p.reel;
+            const int ix = rx + 6, iy = ry + 15, iw = rw - 22;
+            reelWheel(ix + 14, iy + 16, 12, 0.6f, -spin * 2);
+            reelWheel(ix + iw - 14, iy + 16, 12, 0.4f, -spin * 2);
+            cv.rect(ix + 27, iy + 10, iw - 54, 12, pal::ink);
+            const int n = reel.splicesUsed(), len = std::max(1, reel.recorded());
+            for (int k = 1; k < n; ++k) cv.rect(ix + 27 + (iw - 54) * reel.spliceStart(k) / len, iy + 11, 2, 10, pal::red);
+            if (reel.recorded() > 0) cv.rect(ix + 27 + static_cast<int>(reel.head() * (iw - 55)), iy + 8, 1, 16, pal::white);
+            const int cur = reel.splice(p.shownReel.organize);
+            const int shown = std::min(n, 8);
+            for (int k = 0; k < shown; ++k)
+            {
+                const int X = ix + 4 + k * ((iw - 8) / 8);
+                const int bw = (iw - 8) / 8 - 2;
+                if (k == cur) cv.rect(X, iy + 30, bw, rh - 66, pal::red);
+                else { cv.frame(X, iy + 30, bw, rh - 66, pal::ink); hann(X + 1, iy + 30 + rh - 68, bw - 2, static_cast<int>((rh - 70) * (0.3f + 0.6f * reel.peak(reel.spliceStart(k) / static_cast<float>(len), reel.spliceEnd(k) / static_cast<float>(len)))), 0.4f, pal::ink); }
+            }
+            if (reel.recorded() == 0) cv.text(reel.isRecording() ? "RECORDING" : "EMPTY REEL", ix + iw / 2.0f, iy + 44, 8, pal::grey, false, 1);
+            if (reel.isRecording()) cv.rect(ix + iw - 7, iy + 2, 4, 4, pal::red);
+        }
+        static const std::array<const char*, 6> reelSources {"IN", "WARP", "P1", "P2", "P3", "STR"};
+        static const std::array<const char*, 6> stretchSources {"IN", "WARP", "P1", "P2", "P3", "REEL"};
+        inputChips(rx + 6, ry + rh - 16, rw - 22, reelIn0, "reelIn", reelSources, prints, "REEL");
+        jack(rx - 1, ry + 30, true);
+        jack(rx + rw, ry + 30, param("lvReel") > 0.001f);
+        // STRETCH module
+        const int sx = 350, sy = 176, sw = 146, sh = 104;
+        module(sx, sy, sw, sh, "STRETCH", open0 + 2, level0 + 2, "lvStretch", "STRETCH: a sound slowed into a still, liquid surface");
+        {
+            const int ix = sx + 6, iy = sy + 15, iw = sw - 22, ih = sh - 33;
+            cv.rect(ix, iy, iw, ih, pal::white);
+            liquid(ix + 1, iy + 1, iw - 2, ih - 2, p.shownStretch.factor, p.stretch.shownLevel());
+            cv.frame(ix, iy, iw, ih, pal::ink);
+            if (p.shownStretch.hold) { cv.rect(ix + iw - 22, iy + 2, 20, 8, pal::red); cv.text("HOLD", ix + iw - 12.0f, iy + 8.2f, 7, pal::white, false, 1); }
+        }
+        inputChips(sx + 6, sy + sh - 16, sw - 22, stretchIn0, "stretchIn", stretchSources, prints, "STRETCH");
+        jack(sx - 1, sy + 30, true);
+        jack(sx + sw, sy + 30, param("lvStretch") > 0.001f);
+        // OUT
+        speaker(536, 66, 80, 190);
+        jack(536, 110, true);
+        // cables: solid = feeding OUT or a machine, dotted grey = silent
+        cable(94, 76, wx - 1, wy + 30, pal::ink);
+        const auto source = [&](int s, bool forReel) -> Point<float>
+        {
+            if (s == 0) return {94, 76};
+            if (s == 1) return {static_cast<float>(wx + ww), static_cast<float>(wy + 56)};
+            if (s <= 4) return {static_cast<float>(wx + ww), static_cast<float>(wy + 66 + (s - 1) * 10)};
+            return forReel ? Point<float>(static_cast<float>(sx + sw), static_cast<float>(sy + 30))
+                           : Point<float>(static_cast<float>(rx + rw), static_cast<float>(ry + 30));
+        };
+        const auto rs = source(roundToInt(param("reelIn")), true);
+        const auto ss = source(roundToInt(param("stretchIn")), false);
+        const auto lw = param("lvWarp"), lr = param("lvReel"), ls = param("lvStretch");
+        cable(rs.x, rs.y, rx - 1, ry + 30, lr > 0.001f ? pal::ink : pal::grey, lr > 0.001f ? 0 : 2);
+        cable(ss.x, ss.y, sx - 1, sy + 30, ls > 0.001f ? pal::ink : pal::grey, ls > 0.001f ? 0 : 2);
+        cable(wx + ww, wy + 56, 536, 110, lw > 0.001f ? pal::ink : pal::grey, lw > 0.001f ? 0 : 2, lw > 0.001f);
+        cable(rx + rw, ry + 30, 536, 120, lr > 0.001f ? pal::red : pal::grey, lr > 0.001f ? 0 : 2, lr > 0.001f);
+        cable(sx + sw, sy + 30, 536, 130, ls > 0.001f ? pal::red : pal::grey, ls > 0.001f ? 0 : 2, ls > 0.001f);
+        cv.text("fader = level into OUT", 616, 290, 8, pal::dg, false, 2);
+    }
+
+    void liquid(int x, int y, int w, int h, float factor, float level)
+    {
+        using namespace warpUI;
+        const auto slow = 1.2f - factor;
+        const auto amp = std::min(1.0f, 0.25f + level * 6);
+        for (int c = 0; c < w; ++c)
+            for (int r = 0; r < h; ++r)
+            {
+                const auto f = 0.5f + 0.5f * std::sin(c * 0.05f * slow + r * 0.3f + spin * 0.6f) * std::cos(r * 0.11f - c * 0.02f + spin * 0.2f);
+                cv.sh(x + c, y + r, f * 0.75f * amp * (0.3f + 0.7f * r / static_cast<float>(h)), pal::ink);
+            }
+    }
+
+    void reelArt(size_t i, int x, int y, int w, int h, float v)
+    {
+        using namespace warpUI;
+        switch (i)
+        {
+            case 0:
+            {
+                cv.rect(x, y + 8, w, h - 16, pal::ink);
+                for (int k = x + 2; k < x + w; k += 5) cv.rect(k, y + 9, 2, 1, pal::white);
+                const int gw = std::max(3, static_cast<int>(v * v * (w - 4)));
+                cv.frame(x + 2, y + 11, gw, h - 22, pal::white);
+                cv.rect(x + 2 + gw, y + 6, 1, h - 12, pal::red);
+                break;
+            }
+            case 1:
+            {
+                cv.frame(x, y + 8, w, h - 16, pal::ink);
+                const int X = x + 2 + static_cast<int>(v * (w - 14));
+                cv.rect(X, y + 10, 10, h - 20, pal::red);
+                cv.line(x + 2, y + h / 2.0f, X, y + h / 2.0f, pal::grey, 2);
+                break;
+            }
+            case 2:
+            {
+                const auto sp = (v - 0.5f) * 4;
+                const int cx = x + w / 2, cy = y + h / 2;
+                reelWheel(cx - 16, cy, std::min(h / 2 - 1, 13), 0.6f, -spin * sp);
+                reelWheel(cx + 16, cy, std::min(h / 2 - 1, 13), 0.4f, -spin * sp);
+                const int ax = sp >= 0 ? cx + 34 : cx - 34, dir = sp >= 0 ? 1 : -1;
+                cv.line(cx - 30, y + 2, cx + 30, y + 2, pal::ink);
+                cv.line(ax - dir * 8, y + 2, ax, y + 2, pal::red);
+                cv.line(ax, y + 2, ax - dir * 3, y - 1, pal::red);
+                cv.line(ax, y + 2, ax - dir * 3, y + 5, pal::red);
+                break;
+            }
+            case 3:
+            {
+                const int n = 2 + roundToInt(v * 8);
+                for (int k = 0; k < n; ++k)
+                {
+                    const int gx = x + k * (w - 22) / std::max(1, n - 1);
+                    const auto off = v > 0.6f ? static_cast<int>(std::sin(k * 2.3f + std::floor(spin * 2)) * (v - 0.6f) * 12) : 0;
+                    hann(gx, y + h - 2 + off, 22, h - 6, 0.3f, off != 0 ? pal::red : pal::ink);
+                }
+                break;
+            }
+            case 4:
+            {
+                const int n = std::max(1, std::min(8, p.reel.splicesUsed()));
+                const int c = std::min(n - 1, static_cast<int>(v * n));
+                for (int k = 0; k < n; ++k)
+                {
+                    const int X = x + k * (w / n);
+                    if (k == c) cv.rect(X + 1, y + 6, w / n - 2, h - 12, pal::red);
+                    else cv.frame(X + 1, y + 6, w / n - 2, h - 12, pal::ink);
+                }
+                break;
+            }
+            default:
+            {
+                const int sx = x + static_cast<int>(w * (1 - v));
+                cv.srect(x + 2, y + 4, sx - x - 3, h - 8, 0.4f, pal::ink);
+                cv.frame(x + 2, y + 4, std::max(2, sx - x - 3), h - 8, pal::ink);
+                cv.rect(sx + 1, y + 4, x + w - sx - 3, h - 8, pal::red);
+                cv.line(sx, y, sx, y + h - 1, pal::ink);
+            }
+        }
+    }
+
+    void stretchArt(size_t i, int x, int y, int w, int h, float v)
+    {
+        using namespace warpUI;
+        if (i == 0)
+        {
+            // a short wave pulled long: the red span is one second of input
+            const auto f = std::pow(2.0f, v * 6.0f);
+            const int span = std::max(2, static_cast<int>(w / f));
+            const auto cycles = 12.0f / std::sqrt(f);
+            float last = 0;
+            for (int k = 0; k < w; ++k)
+            {
+                const auto a = y + (h - 6) / 2.0f - std::sin(k / static_cast<float>(w) * cycles * 6.2831f) * ((h - 6) / 2.0f - 2);
+                if (k > 0) cv.line(x + k - 1.0f, last, static_cast<float>(x + k), a, pal::ink);
+                last = a;
+            }
+            cv.rect(x, y + h - 4, span, 3, pal::red);
+            cv.line(x + span, y + h - 3, x + w - 1, y + h - 3, pal::grey, 2);
+        }
+        else if (i == 1)
+        {
+            const int n = 5;
+            const int sel = std::clamp(static_cast<int>(v * 4.99f), 0, 4);
+            for (int k = 0; k < n; ++k)
+            {
+                const int ww = 6 + k * (w - 10) / 5;
+                hann(x + (w - ww) / 2, y + h - 2, ww, h - 4 - (n - k) * 2, k == sel ? 0.6f : 0.0f, k == sel ? pal::red : pal::lg);
+            }
+        }
+        else
+        {
+            const int mid = x + w / 2;
+            for (int k = 0; k < h; ++k)
+            {
+                const auto a = std::sin(k * 0.4f + spin) * (w / 4.0f);
+                cv.p(mid - w / 4.0f + a * (1 - v) * 0.2f - v * w * 0.2f, y + k, pal::ink);
+                cv.p(mid + w / 4.0f - a * 0.2f + v * w * 0.2f, y + k, pal::red);
+            }
+        }
+    }
+
+    void drawReel()
+    {
+        using namespace warpUI;
+        const auto& reel = p.reel;
+        static const std::array<const char*, 6> src {"IN", "WARP", "P1", "P2", "P3", "STRETCH"};
+        windowBox(6, 26, 624, 180, "REEL", String("cut · organize · gene  ·  input ") + src[static_cast<size_t>(std::clamp(roundToInt(param("reelIn")), 0, 5))]);
+        bandChip(400, 28, 40, reel.isRecording() ? "STOP REC" : "REC", reel.isRecording(), recB, "rec: record the reel's input. a new reel cuts itself at transients, over an old one sos decides what stays");
+        bandChip(444, 28, 44, "SPLICE", false, spliceB, "splice: cut the reel where the gene plays now");
+        bandChip(492, 28, 66, "CLEAR SPLICES", false, clearB, "clear splices: one long splice again");
+        bandChip(562, 28, 64, "ERASE REEL", false, eraseB, "erase: empty the reel");
+        measuring(10, 40, 616, 162);
+        const int len = std::max(1, reel.recorded());
+        const auto rc = p.shownReel;
+        const auto speed = (rc.speed - 0.5f) * 4;
+        const auto pos = reel.head();
+        reelWheel(52, 84, 34, 0.75f - pos * 0.4f, -spin * speed);
+        reelWheel(588, 84, 34, 0.35f + pos * 0.4f, -spin * speed);
+        cv.line(52, 50, 92, 62, pal::ink); cv.line(588, 50, 548, 62, pal::ink);
+        cv.line(52, 118, 92, 104, pal::ink); cv.line(588, 118, 548, 104, pal::ink);
+        const int x0 = 92, x1 = 548, y0 = 62, y1 = 104, W2 = x1 - x0;
+        cv.rect(x0, y0, W2, y1 - y0, pal::ink);
+        for (int x = x0 + 3; x < x1 - 2; x += 6) { cv.rect(x, y0 + 2, 3, 2, pal::white); cv.rect(x, y1 - 4, 3, 2, pal::white); }
+        if (reel.recorded() > 0)
+            for (int x = x0; x < x1; ++x)
+            {
+                const auto a = std::min(1.0f, reel.peak((x - x0) / static_cast<float>(W2), (x - x0 + 1) / static_cast<float>(W2)) * 1.6f) * 14 + 1;
+                for (int j = static_cast<int>(-a); j < static_cast<int>(a); ++j) cv.sh(x, 83 + j, 0.55f * (1 - std::abs(j) / (a + 3)), pal::white);
+            }
+        else cv.text(reel.isRecording() ? "RECORDING ..." : "EMPTY REEL · press REC", 320, 86, 10, pal::grey, false, 1);
+        const int n = reel.splicesUsed();
+        const int cs = reel.splice(rc.organize);
+        for (int k = 1; k < n; ++k)
+        {
+            const int X = x0 + static_cast<int>(static_cast<long long>(reel.spliceStart(k)) * W2 / len);
+            cv.line(X - 3, y0, X + 3, y1 - 1, pal::white);
+            cv.rect(X - 2, y0 + 8, 5, 26, pal::red);
+            cv.frame(X - 2, y0 + 8, 5, 26, pal::ink);
+        }
+        if (reel.recorded() > 0)
+        {
+            const int sa = x0 + static_cast<int>(static_cast<long long>(reel.spliceStart(cs)) * W2 / len);
+            const int sb = x0 + static_cast<int>(static_cast<long long>(reel.spliceEnd(cs)) * W2 / len);
+            cv.line(sa, y0 - 4, sb, y0 - 4, pal::red); cv.line(sa, y0 - 4, sa, y0 - 1, pal::red); cv.line(sb, y0 - 4, sb, y0 - 1, pal::red);
+            cv.line(sa, y1 + 3, sb, y1 + 3, pal::red);
+            const auto gl = std::max(3.0f, (sb - sa) * rc.gene * rc.gene);
+            const auto gs = sa + (sb - sa - gl) * rc.slide;
+            cv.frame(static_cast<int>(gs), y0 + 6, static_cast<int>(gl), y1 - y0 - 12, pal::white);
+            const int PX = x0 + static_cast<int>(pos * W2);
+            cv.line(PX, y0 - 2, PX, y1 + 1, pal::red);
+            cv.rect(PX - 1, y0 - 4, 3, 3, pal::red);
+            if (reel.isRecording())
+            {
+                const int RX = x0 + static_cast<int>(reel.recordPosition() * W2);
+                cv.rect(RX - 1, y1 + 1, 3, 3, pal::red);
+            }
+        }
+        for (int k = 0; k < std::min(n, 16); ++k)
+        {
+            const auto mid = (reel.spliceStart(k) + reel.spliceEnd(k)) / 2.0f / len;
+            const int X = x0 + static_cast<int>(mid * W2);
+            cv.rect(X - 7, y1 + 6, 14, 8, k == cs ? pal::red : pal::white);
+            cv.frame(X - 7, y1 + 6, 14, 8, pal::ink);
+            cv.text(String(k + 1).paddedLeft('0', 2), static_cast<float>(X), y1 + 12.3f, 8, k == cs ? pal::white : pal::ink, false, 1);
+        }
+        reg(10, 44, 616, 80, reelObj, "the reel: tape between two spools. red tape = splices, white box = the gene, red line = playhead");
+        // GENE window
+        station(92, 126, 200, 70, "GENE  ·  overlap and scatter");
+        {
+            const int x = 92, y = 135, w = 200, h = 61;
+            const int gn = 2 + roundToInt(rc.morph * 9);
+            const auto gw = std::max(12.0f, 20 + rc.gene * 40);
+            for (int k = 0; k < gn; ++k)
+            {
+                const auto gx = x + 6 + k * (w - 12 - gw) / std::max(1, gn - 1);
+                const auto off = rc.morph > 0.6f ? std::sin(k * 2.3f + std::floor(spin * 2)) * (rc.morph - 0.6f) * 30 : 0.0f;
+                hann(static_cast<int>(gx), static_cast<int>(y + h - 6 + off), static_cast<int>(gw), h - 24, 0.35f + 0.3f * (k % 2), off != 0 ? pal::red : pal::ink);
+            }
+        }
+        // ORGANIZE carousel, free on the paper
+        cv.text("ORGANIZE", 314, 132, 9, pal::dg);
+        const int cx = 360, cy = 166, slots = std::max(1, std::min(n, 12));
+        for (int k = 0; k < slots; ++k)
+        {
+            const auto a = (k - cs) / static_cast<float>(slots) * 6.2831853f - 1.5707963f;
+            const int X = cx + static_cast<int>(std::cos(a) * 30), Y = cy + static_cast<int>(std::sin(a) * 16);
+            const bool on = k == cs;
+            cv.rect(X - 5, Y - 3, 12, 9, pal::ink);
+            cv.rect(X - 6, Y - 4, 12, 9, on ? pal::red : pal::white);
+            cv.frame(X - 6, Y - 4, 12, 9, pal::ink);
+            for (int j = 0; j < 3; ++j) cv.p(X - 3 + j * 3, Y + 2, on ? pal::white : pal::ink);
+        }
+        cv.circ(cx, cy, 4, pal::ink, true);
+        // SOS heads, free on the paper
+        cv.text("SOS", 430, 132, 9, pal::dg);
+        const int hx = 468, hy = 142;
+        cv.line(424, hy, 560, hy, pal::ink); cv.line(424, hy + 3, 560, hy + 3, pal::ink);
+        cv.srect(425, hy + 1, 135, 2, 0.5f, pal::ink);
+        cv.rect(hx - 10, hy + 5, 20, 18, pal::ink); cv.rect(hx - 7, hy + 5, 14, 14, pal::dg); cv.rect(hx - 1, hy + 4, 2, 3, pal::white);
+        cv.rect(hx + 16, hy + 5, 20, 18, pal::ink); cv.rect(hx + 19, hy + 5, 14, 14, pal::dg);
+        cv.text("REC", static_cast<float>(hx), hy + 30.0f, 8, reel.isRecording() ? pal::red : pal::dg, false, 1);
+        cv.text("PLAY", hx + 26.0f, hy + 30.0f, 8, pal::dg, false, 1);
+        if (reel.isRecording()) cv.rect(hx - 2, hy - 4, 4, 4, pal::red);
+        cv.srect(424, hy + 38, static_cast<int>(136 * (1 - rc.sos)), 6, 0.5f, pal::ink);
+        cv.rect(424 + static_cast<int>(136 * (1 - rc.sos)), hy + 38, static_cast<int>(136 * rc.sos), 6, pal::ink);
+        cv.text("LIVE", 424, hy + 52.0f, 8, pal::dg);
+        cv.text("REEL", 560, hy + 52.0f, 8, pal::dg, false, 2);
+
+        windowBox(6, 210, 624, 88, "TAPE", "gene · slide · speed · morph · organize · sos");
+        cv.text("bracket = morph range", 624, 218.4f, 10, pal::white, false, 2);
+        for (size_t i = 0; i < 6; ++i) tile(i, 12 + static_cast<int>(i) * 103, 226, 99, 68);
+    }
+
+    void drawStretch()
+    {
+        using namespace warpUI;
+        static const std::array<const char*, 6> src {"IN", "WARP", "P1", "P2", "P3", "REEL"};
+        const auto sc = p.shownStretch;
+        windowBox(6, 26, 624, 180, "STRETCH", String("slow · smear · surface  ·  input ") + src[static_cast<size_t>(std::clamp(roundToInt(param("stretchIn")), 0, 5))]);
+        bandChip(562, 28, 64, sc.hold ? "HOLDING" : "HOLD", sc.hold, holdB, "hold: stop writing new input. the surface keeps circling through what is on the tape");
+        measuring(10, 40, 616, 162);
+        // the input tape, newest on the right; the read head trails behind it
+        cv.text("INPUT TAPE · 20 S", 18, 50, 8, pal::dg);
+        cv.rect(18, 56, 600, 22, pal::ink);
+        for (int x = 0; x < 600; ++x)
+        {
+            const auto a = (0.3f + 0.5f * std::abs(std::sin(x * 0.11f + (sc.hold ? 0 : spin * 3)) * std::cos(x * 0.023f))) * 9;
+            for (int j = static_cast<int>(-a); j < static_cast<int>(a); ++j) cv.sh(18 + x, 67 + j, 0.5f, pal::white);
+        }
+        const int head = 18 + 600 - 4 - static_cast<int>(std::min(1.0f, p.stretch.headPosition()) * 596);
+        const int win = std::max(3, static_cast<int>(p.stretch.seconds(sc.window) / 20.0 * 600));
+        cv.frame(head - win, 54, win, 26, pal::red);
+        cv.frame(head - win - 1, 53, win + 2, 28, pal::red);
+        cv.text("READ HEAD  " + String(std::pow(2.0f, sc.factor * 6.0f), 1) + "x SLOWER", static_cast<float>(head + 4), 88, 8, pal::red);
+        // the window is pulled into a long surface
+        const int sx = 120, sy = 102, sw = 400, sh = 92;
+        cv.line(head - win, 80, sx, sy, pal::red, 2);
+        cv.line(head, 80, sx + sw, sy, pal::red, 2);
+        station(sx - 2, sy - 9, sw + 4, sh + 9, "SURFACE");
+        liquid(sx, sy, sw, sh, sc.factor, p.stretch.shownLevel());
+        for (int k = 0; k < sh; k += 2)
+        {
+            const auto off = static_cast<int>(sc.spread * 12 * std::sin(k * 0.2f + spin));
+            cv.p(sx + 4 + off + 6, sy + k, pal::red);
+            cv.p(sx + sw - 6 - off - 6, sy + k, pal::red);
+        }
+        reg(10, 44, 616, 158, reelObj, "stretch: the red window is read from the tape and smeared into the surface below");
+
+        windowBox(6, 210, 624, 88, "SURFACE", "stretch · window · spread");
+        cv.text("bracket = morph range", 624, 218.4f, 10, pal::white, false, 2);
+        for (size_t i = 0; i < 3; ++i) tile(i, 12 + static_cast<int>(i) * 206, 226, 202, 68);
     }
 
     // ---------- sections ----------
@@ -751,6 +1326,11 @@ private:
         button(244, 6, 56, captured ? "SOURCE HELD" : "CAPTURE", captured ? 3 : 2, captureB, "capture: hold up to four beats of input on the source disc");
         button(306, 6, 30, "DEMO", 0, demoB, "demo: load the demo loop onto the source disc");
         button(342, 6, 56, "BACK TO INPUT", 0, liveB, "back to input: empty the source and listen to the input again");
+        static const std::array<const char*, 4> tabs {"OVERVIEW", "WARP", "REEL", "STRETCH"};
+        static const std::array<int, 4> tx {404, 450, 480, 510}, tw {44, 28, 28, 36};
+        for (int k = 0; k < 4; ++k)
+            button(tx[static_cast<size_t>(k)], 6, tw[static_cast<size_t>(k)], tabs[static_cast<size_t>(k)], page == k ? 1 : 0, page0 + k,
+                   k == 0 ? "overview: connect sounds and machines" : String("open ") + tabs[static_cast<size_t>(k)]);
         const bool host = p.hasTransport.load();
         const bool paused = host ? p.hostHold.load() : !p.localPlay.load();
         button(548, 6, 52, host ? (paused ? "FOLLOW HOST" : "HOLD DECK") : (paused ? "PLAY" : "PAUSE"),
@@ -1066,37 +1646,41 @@ private:
         using namespace warpUI;
         const auto flags = p.flags.load();
         const bool kept = (flags & 2) != 0;
-        windowBox(6, 302, 624, 92, "MORPH", "X clean > broken · Y source > newest");
+        windowBox(6, 302, 624, 92, "MORPH", page == 0 ? "one gesture for every machine" : page == 2 ? "X tidy > scattered · Y source > newest"
+                                             : page == 3 ? "X still > molten · Y source > newest" : "X clean > broken · Y source > newest");
         const int memory = roundToInt(param("memory"));
-        bandChip(412, 304, 54, kept ? "LOOP KEPT" : "KEEP LAST", kept, keepB, "keep: loop the last moves of the deck. touch a control to take over");
+        bandChip(412, 304, 54, kept ? "LOOP KEPT" : "KEEP LAST", kept, keepB, "keep: loop your last morph moves and deck moves. touch to take over, it carries on after");
         static const std::array<const char*, 3> ml {"1", "2", "4"};
         for (int k = 0; k < 3; ++k) bandChip(470 + k * 14, 304, 12, ml[static_cast<size_t>(k)], memory == k, mem0 + k, "loop length in bars for keep");
         bandChip(516, 304, 40, "STOP", false, stopB, "stop: release the kept loop");
         cv.text(kept ? (p.playing.load() ? "LOOP PLAYING" : "LOOP HELD") : "BUFFER LIVE", 624, 310.4f, 9, pal::white, false, 2);
         cv.rect(10, 316, 614, 74, pal::white);
         cv.frame(10, 316, 614, 74, pal::ink);
-        const auto mx = param("morphX"), my = param("morphY");
+        const auto mx = p.shownMorphX.load(), my = p.shownMorphY.load();
+        const auto gst = p.gestureState.load();
+        const bool handKept = (gst & 1) != 0;
         const int top = 319, lh = 9;
-        for (size_t i = 0; i < 7; ++i)
+        const auto lanes = knobCount();
+        for (size_t i = 0; i < lanes; ++i)
         {
             const int y = top + static_cast<int>(i) * lh;
             const int id = lane0 + static_cast<int>(i);
             const bool hv = hovered(id) || hovered(tile0 + static_cast<int>(i)) || dragId == id;
-            cv.text(machines[i].lane, 14, y + 6.5f, 8, hv ? pal::red : pal::ink);
-            cv.rect(44, y + 3, 3, 3, machines[i].colour);
+            cv.text(knob(i).lane, 14, y + 6.5f, 8, hv ? pal::red : pal::ink);
+            cv.rect(44, y + 3, 3, 3, knob(i).colour);
             const auto b = baseOf(i), dv = depthOf(i);
             for (int x = 0; x < laneW; ++x)
             {
                 const auto v = jlimit(0.0f, 1.0f, b + dv * x / (laneW - 1.0f));
                 for (int j = 0; j < lh - 2; ++j) cv.sh(laneX + x, y + j, v * 0.85f, hv ? pal::red : pal::ink);
             }
-            reg(10, y, laneX + laneW - 10, lh, id, String("lane ") + machines[i].name
+            reg(10, y, laneX + laneW - 10, lh, id, String("lane ") + knob(i).name
                 + ": dither = its value along morph X. drag up or down to set how far morph moves it");
         }
         const int LX = laneX + static_cast<int>(mx * (laneW - 1));
         cv.line(LX, 317, LX, 388, pal::red);
         cv.line(LX + 1, 317, LX + 1, 388, pal::red);
-        for (int i = 0; i < 7; ++i)
+        for (int i = 0; i < static_cast<int>(lanes); ++i)
         {
             const int y = top + i * lh + lh / 2 - 2;
             cv.rect(LX - 2, y, 6, 4, pal::red);
@@ -1104,7 +1688,7 @@ private:
         }
         reg(laneX - 4, 316, laneW + 8, 74, laser, "morph X: drag the laser. every machine moves along its own range at once");
         // re-register lanes on top of the laser area only at the label column, so lanes stay draggable
-        for (int i = 0; i < 7; ++i) reg(10, top + i * lh, laneX - 12, lh, lane0 + i, "lane: drag up or down to set the morph depth");
+        for (int i = 0; i < static_cast<int>(lanes); ++i) reg(10, top + i * lh, laneX - 12, lh, lane0 + i, "lane: drag up or down to set the morph depth");
 
         // XY morph field
         const int fx = padX, fy = padY, fw = padW, fh = padH;
@@ -1130,6 +1714,18 @@ private:
             const auto a = trail[(trailHead + k - 1) % trail.size()], c = trail[(trailHead + k) % trail.size()];
             cv.line(fx + a.x * (fw - 1), fy + fh - 1 - a.y * (fh - 1), fx + c.x * (fw - 1), fy + fh - 1 - c.y * (fh - 1), pal::grey);
         }
+        if (handKept && p.gesturePathReady.load())
+        {
+            // the kept hand movement: a red dotted loop, with the playhead running along it
+            Point<float> prev;
+            for (size_t k = 0; k <= p.gesturePath.size(); ++k)
+            {
+                const auto& g = p.gesturePath[k % p.gesturePath.size()];
+                const Point<float> q {fx + g[0].load() * (fw - 1), fy + fh - 1 - g[1].load() * (fh - 1)};
+                if (k > 0) cv.line(prev.x, prev.y, q.x, q.y, pal::red, 2);
+                prev = q;
+            }
+        }
         const int cx = fx + static_cast<int>(mx * (fw - 1)), cy = fy + fh - 1 - static_cast<int>(my * (fh - 1));
         cv.line(cx, fy, cx, fy + fh - 1, pal::red, 1);
         cv.line(fx, cy, fx + fw - 1, cy, pal::red, 1);
@@ -1144,15 +1740,20 @@ private:
         cv.text(solo == 0 ? String("SOURCE") : "P" + String(solo), 620, 349, 10, pal::red, false, 2);
         cv.text("source > newest", rx, 357, 8, pal::dg);
         cv.text("KEEP", rx, 371, 9, pal::dg);
-        cv.text(kept ? String(1 << memory) + " BAR" : String("LIVE"), 620, 371, 10, pal::ink, false, 2);
-        cv.text(p.soloLayer.load() > 0 ? "S button holds Y" : "touch to take over", rx, 379, 8, pal::dg);
+        cv.text(handKept ? String(1 << memory) + " BAR" : String("LIVE"), 620, 371, 10, handKept ? pal::red : pal::ink, false, 2);
+        cv.text(p.soloLayer.load() > 0 ? "S button holds Y" : (gst & 2) != 0 ? "your hand has it" : handKept ? "hand loop playing" : "touch to take over", rx, 379, 8, pal::dg);
     }
 
     void drawStatus()
     {
         using namespace warpUI;
         cv.line(0, 397, GW - 1, 397, pal::line);
-        String help = "WARP: one source, three printed generations. morph X bends every machine, Y travels through the generations";
+        static const std::array<const char*, 4> pageHelp {
+            "overview: connect sounds and machines. pick each machine's input, the faders set what reaches OUT",
+            "WARP: one source, three printed generations. morph X bends every machine, Y travels through the generations",
+            "reel: cut, organize and replay a sound as genes. REC fills the reel, it cuts itself at transients",
+            "stretch: a sound slowed until it becomes a still surface. HOLD keeps what is on the tape"};
+        String help = pageHelp[static_cast<size_t>(std::clamp(page, 0, 3))];
         for (auto it = regions.rbegin(); it != regions.rend(); ++it)
             if (it->id == hover) { help = it->help; break; }
         cv.text("> " + help, 6, 407, 11, pal::white);
@@ -1173,7 +1774,7 @@ private:
         }
         if (frameCount % 2 == 0)
         {
-            trail[trailHead] = {param("morphX"), param("morphY")};
+            trail[trailHead] = {p.shownMorphX.load(), p.shownMorphY.load()};
             trailHead = (trailHead + 1) % trail.size();
         }
         p.motionQueue.read(p.motionQueue.getNumReady());
@@ -1193,6 +1794,7 @@ private:
             peaks[0] = std::max(peaks[0], std::abs(pair.l));
             peaks[1] = std::max(peaks[1], std::abs(pair.r));
         }
+        outLevel = std::max(peaks[0], peaks[1]);
         for (size_t i = 0; i < frame.input.size(); ++i)
         {
             const auto windowGain = 0.5f - 0.5f * std::cos(tau * static_cast<float>(i) / MonitorFrame::size);
@@ -1230,7 +1832,8 @@ private:
     int hover = 0, dragId = 0, frameCount = 0, tailFlash = 0, column = 0;
     unsigned lastTail = 0;
     Point<float> dragStart;
-    float dragValue = 0, spin = 0, trackScroll = 0;
+    float dragValue = 0, spin = 0, trackScroll = 0, outLevel = 0;
+    int page = 1;
     std::array<std::array<float, 24>, 9> ridges {};
     size_t ridgeHead = 0;
     std::array<Point<float>, 48> trail {};

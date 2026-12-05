@@ -80,6 +80,15 @@ public:
         routedTail = false;
     }
 
+    // a print played straight, for using it as a sound of its own
+    Stereo printSample(int row, int64_t position) const noexcept
+    {
+        if (row <= 0 || row > count) return {};
+        const auto& layer = layers[static_cast<size_t>(active[static_cast<size_t>(row - 1)])];
+        if (layer.length == 0) return {};
+        return layer.read(static_cast<double>(position % layer.length));
+    }
+
     void placeReader(float phase, float x, int solo = 0) noexcept
     {
         const auto row = std::clamp(solo, 0, count);

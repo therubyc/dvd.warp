@@ -1,5 +1,8 @@
 #include "BinaryData.h"
 #include "Machine.h"
+#include "Gesture.h"
+#include "Reel.h"
+#include "Stretch.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <initializer_list>
 
@@ -37,9 +40,42 @@ AudioProcessorValueTreeState::ParameterLayout layout()
         std::make_unique<Float>(ParameterID{"dSplice", 2}, "Morph Depth Splice", -1.0f, 1.0f, 0.45f),
         std::make_unique<Float>(ParameterID{"dFreeze", 2}, "Morph Depth Patch", -1.0f, 1.0f, 0.40f),
         std::make_unique<Float>(ParameterID{"dBlend", 2}, "Morph Depth Blend", -1.0f, 1.0f, 0.40f),
-        std::make_unique<Float>(ParameterID{"dSmear", 2}, "Morph Depth Smear", -1.0f, 1.0f, 0.60f)
+        std::make_unique<Float>(ParameterID{"dSmear", 2}, "Morph Depth Smear", -1.0f, 1.0f, 0.60f),
+        // 0.6 overview: REEL and STRETCH next to WARP, each with its own input, level and morph amount.
+        std::make_unique<Choice>(ParameterID{"reelIn", 3}, "Reel Input", StringArray{"In", "Warp", "P1", "P2", "P3", "Stretch"}, 0),
+        std::make_unique<Choice>(ParameterID{"stretchIn", 3}, "Stretch Input", StringArray{"In", "Warp", "P1", "P2", "P3", "Reel"}, 1),
+        std::make_unique<Float>(ParameterID{"lvWarp", 3}, "Warp Level", 0.0f, 1.0f, 1.0f),
+        std::make_unique<Float>(ParameterID{"lvReel", 3}, "Reel Level", 0.0f, 1.0f, 0.0f),
+        std::make_unique<Float>(ParameterID{"lvStretch", 3}, "Stretch Level", 0.0f, 1.0f, 0.0f),
+        std::make_unique<Float>(ParameterID{"amWarp", 3}, "Morph Amount Warp", 0.0f, 1.0f, 1.0f),
+        std::make_unique<Float>(ParameterID{"amReel", 3}, "Morph Amount Reel", 0.0f, 1.0f, 1.0f),
+        std::make_unique<Float>(ParameterID{"amStretch", 3}, "Morph Amount Stretch", 0.0f, 1.0f, 1.0f),
+        std::make_unique<Float>(ParameterID{"rGene", 3}, "Reel Gene Size", 0.0f, 1.0f, 0.55f),
+        std::make_unique<Float>(ParameterID{"rSlide", 3}, "Reel Slide", 0.0f, 1.0f, 0.20f),
+        std::make_unique<Float>(ParameterID{"rSpeed", 3}, "Reel Vari-Speed", 0.0f, 1.0f, 0.75f),
+        std::make_unique<Float>(ParameterID{"rMorph", 3}, "Reel Morph", 0.0f, 1.0f, 0.25f),
+        std::make_unique<Float>(ParameterID{"rOrg", 3}, "Reel Organize", 0.0f, 1.0f, 0.0f),
+        std::make_unique<Float>(ParameterID{"rSos", 3}, "Reel Sound on Sound", 0.0f, 1.0f, 1.0f),
+        std::make_unique<Float>(ParameterID{"drGene", 3}, "Morph Depth Gene", -1.0f, 1.0f, -0.40f),
+        std::make_unique<Float>(ParameterID{"drSlide", 3}, "Morph Depth Slide", -1.0f, 1.0f, 0.55f),
+        std::make_unique<Float>(ParameterID{"drSpeed", 3}, "Morph Depth Vari-Speed", -1.0f, 1.0f, -0.30f),
+        std::make_unique<Float>(ParameterID{"drMorph", 3}, "Morph Depth Gene Morph", -1.0f, 1.0f, 0.60f),
+        std::make_unique<Float>(ParameterID{"drOrg", 3}, "Morph Depth Organize", -1.0f, 1.0f, 0.80f),
+        std::make_unique<Float>(ParameterID{"drSos", 3}, "Morph Depth SOS", -1.0f, 1.0f, 0.0f),
+        std::make_unique<Float>(ParameterID{"sFactor", 3}, "Stretch Factor", 0.0f, 1.0f, 0.5f),
+        std::make_unique<Float>(ParameterID{"sWindow", 3}, "Stretch Window", 0.0f, 1.0f, 0.6f),
+        std::make_unique<Float>(ParameterID{"sSpread", 3}, "Stretch Spread", 0.0f, 1.0f, 0.5f),
+        std::make_unique<AudioParameterBool>(ParameterID{"sHold", 3}, "Stretch Hold", false),
+        std::make_unique<Float>(ParameterID{"dsFactor", 3}, "Morph Depth Stretch", -1.0f, 1.0f, 0.40f),
+        std::make_unique<Float>(ParameterID{"dsWindow", 3}, "Morph Depth Window", -1.0f, 1.0f, 0.0f),
+        std::make_unique<Float>(ParameterID{"dsSpread", 3}, "Morph Depth Spread", -1.0f, 1.0f, 0.30f)
     };
 }
+
+enum class Mo : size_t { reelIn, stretchIn, lvWarp, lvReel, lvStretch, amWarp, amReel, amStretch,
+                         rGene, rSlide, rSpeed, rMorph, rOrg, rSos, drGene, drSlide, drSpeed, drMorph, drOrg, drSos,
+                         sFactor, sWindow, sSpread, sHold, dsFactor, dsWindow, dsSpread };
+enum : unsigned { reelRec = 64, reelSplice = 128, reelClear = 256, reelErase = 512 };
 
 // The audio thread publishes bounded snapshots. FFT and drawing stay on the UI thread.
 struct MonitorFrame
@@ -55,6 +91,7 @@ public:
                                                   .withOutput("Output", AudioChannelSet::stereo(), true))
     {
         for (size_t i = 0; i < ids.size(); ++i) values[i] = state.getRawParameterValue(ids[i]);
+        for (size_t i = 0; i < moreIds.size(); ++i) more[i] = state.getRawParameterValue(moreIds[i]);
         for (auto& bin : spectrumBins) bin.store(0.0f, std::memory_order_relaxed);
         for (auto& disc : discBends)
             for (auto& sector : disc) sector.store(0.0f, std::memory_order_relaxed);
@@ -72,6 +109,8 @@ public:
     {
         rate = sampleRate;
         clock = 0;
+        reel.prepare(sampleRate);
+        stretch.prepare(sampleRate);
         hadHostBeat = wasPlaying = false;
         controlMoved.fill(false);
         machine.prepare(sampleRate);
@@ -130,7 +169,44 @@ public:
                     values[10]->load() > 0.5f, values[11]->load() > 0.5f, axes[4],
                     roundToInt(values[13]->load())};
         // Morph X offsets every base value by its own depth. The old morph mode is fixed to Patch.
-        const auto mx = values[14]->load();
+        const auto queued = commands.exchange(0);
+        const auto bars = 1 << roundToInt(values[7]->load());
+        // KEEP loops the morph hand movement too; the deck keeps looping its own lanes as before.
+        if (queued & keep) gesture.toggle(bars, bpm);
+        if (queued & (demo | live)) gesture.release();
+        const auto hand = gesture.process({values[14]->load(), values[15]->load()}, audio.getNumSamples(), rate, running);
+        shownMorphX.store(hand.x);
+        shownMorphY.store(hand.y);
+        gestureState.store((gesture.kept() ? 1 : 0) | (gesture.takenOver() ? 2 : 0));
+        gestureCursor.store(gesture.cursor());
+        if (gesture.kept() && !gesturePathReady.load())
+        {
+            for (size_t k = 0; k < gesturePath.size(); ++k)
+            {
+                const auto pt = gesture.loopPoint(static_cast<float>(k) / gesturePath.size());
+                gesturePath[k][0].store(pt.x);
+                gesturePath[k][1].store(pt.y);
+            }
+            gesturePathReady.store(true);
+        }
+        if (!gesture.kept()) gesturePathReady.store(false);
+        const auto mx = hand.x * m(Mo::amWarp);
+        const auto rx = hand.x * m(Mo::amReel), sx = hand.x * m(Mo::amStretch);
+        const auto bend = [&](Mo base, Mo depth, float x) { return jlimit(0.0f, 1.0f, m(base) + m(depth) * x); };
+        if (queued & reelRec) reel.setRecording(!reel.isRecording());
+        if (queued & reelSplice) reel.addSplice();
+        if (queued & reelClear) reel.clearSplices();
+        if (queued & reelErase) reel.erase();
+        const ReelControls rc {bend(Mo::rGene, Mo::drGene, rx), bend(Mo::rSlide, Mo::drSlide, rx),
+                               bend(Mo::rSpeed, Mo::drSpeed, rx), bend(Mo::rMorph, Mo::drMorph, rx),
+                               bend(Mo::rOrg, Mo::drOrg, rx), bend(Mo::rSos, Mo::drSos, rx)};
+        const StretchControls sc {bend(Mo::sFactor, Mo::dsFactor, sx), bend(Mo::sWindow, Mo::dsWindow, sx),
+                                  bend(Mo::sSpread, Mo::dsSpread, sx), m(Mo::sHold) > 0.5f};
+        const auto reelIn = roundToInt(m(Mo::reelIn)), stretchIn = roundToInt(m(Mo::stretchIn));
+        const auto lvWarp = m(Mo::lvWarp), lvReel = m(Mo::lvReel), lvStretch = m(Mo::lvStretch);
+        const bool stretchOn = lvStretch > 0.0001f || reelIn == 5;
+        shownReel = rc;
+        shownStretch = sc;
         const auto morphed = [&]
         {
             c.pad.x = jlimit(0.0f, 1.0f, c.pad.x + values[16]->load() * mx);
@@ -143,11 +219,10 @@ public:
         c.blend = jlimit(0.0f, 1.0f, c.blend + values[21]->load() * mx);
         c.morphMode = 0;
         morphed();
-        const auto queued = commands.exchange(0);
         if (queued & (demo | live)) soloLayer.store(0);
         // An S button wins. Otherwise morph Y walks from the source to the newest print.
         c.solo = soloLayer.load() > 0 ? soloLayer.load()
-                                       : roundToInt(values[15]->load() * static_cast<float>(machine.count));
+                                       : roundToInt(hand.y * static_cast<float>(machine.count));
         shownSolo.store(c.solo);
         machine.trigger(queued, c, bpm);
         if (queued & (demo | live)) freezeLayer.store(0);
@@ -188,7 +263,7 @@ public:
                     switch (event.getNoteNumber())
                     {
                         case 36: machine.trigger(machine.frozen ? freeze : capture, c, bpm); break;
-                        case 37: machine.trigger(keep, c, bpm); break;
+                        case 37: machine.trigger(keep, c, bpm); gesture.toggle(bars, bpm); break;
                         case 38: machine.trigger(print, c, bpm); break;
                         case 39:
                             soloLayer.store(0);
@@ -201,7 +276,19 @@ public:
                 ++slider;
             }
             const Stereo input {left[i], right[i]};
-            auto output = machine.process(input, c, beat, bpm, running);
+            const auto warped = machine.process(input, c, beat, bpm, running);
+            const auto pick = [&](int source, Stereo other)
+            {
+                if (source == 0) return input;
+                if (source == 1) return warped;
+                if (source <= 4) return machine.printSample(source - 1, printClock);
+                return other;
+            };
+            const auto reeled = reel.process(pick(reelIn, lastStretch), rc, running);
+            if (stretchOn) lastStretch = stretch.process(pick(stretchIn, reeled), sc);
+            else lastStretch = {};
+            ++printClock;
+            const auto output = warped * lvWarp + reeled * lvReel + lastStretch * lvStretch;
             if (left == right) left[i] = 0.5f * (output.l + output.r);
             else { left[i] = output.l; right[i] = output.r; }
             if (monitoring)
@@ -284,7 +371,15 @@ public:
     std::atomic<unsigned> freezeEvent {0}, tailEvent {0};
     std::atomic<bool> localPlay {false}, hostHold {false}, hasTransport {false}, playing {false};
     std::atomic<int> flags {0}, shownLayer {0}, shownSlice {0};
-    std::atomic<int> freezeLayer {0}, soloLayer {0}, shownSolo {0};
+    std::atomic<int> freezeLayer {0}, soloLayer {0}, shownSolo {0}, gestureState {0};
+    std::atomic<float> shownMorphX {0}, shownMorphY {0}, gestureCursor {0};
+    std::array<std::array<std::atomic<float>, 2>, 64> gesturePath {};
+    std::atomic<bool> gesturePathReady {false};
+    // REEL and STRETCH live next to the warp machine; the editor only reads them for drawing
+    Reel reel;
+    Stretch stretch;
+    ReelControls shownReel;
+    StretchControls shownStretch;
     std::array<std::array<std::atomic<float>, 16>, 3> discBends {};
     std::atomic<bool> monitorOpen {false};
     std::array<MonitorFrame, 64> monitorFrames {};
@@ -297,11 +392,19 @@ private:
                                                      "print", "memory", "align", "smear", "patch", "printTail",
                                                      "rateShift", "morph", "morphX", "morphY", "dPos", "dRate",
                                                      "dPitch", "dSplice", "dFreeze", "dBlend", "dSmear"};
+    static constexpr std::array<const char*, 27> moreIds {"reelIn", "stretchIn", "lvWarp", "lvReel", "lvStretch",
+        "amWarp", "amReel", "amStretch", "rGene", "rSlide", "rSpeed", "rMorph", "rOrg", "rSos", "drGene", "drSlide",
+        "drSpeed", "drMorph", "drOrg", "drSos", "sFactor", "sWindow", "sSpread", "sHold", "dsFactor", "dsWindow", "dsSpread"};
+    std::array<std::atomic<float>*, moreIds.size()> more {};
     static constexpr std::array<size_t, 5> midiParameters {0, 1, 2, 9, 12};
     std::array<std::atomic<float>*, ids.size()> values {};
     std::array<float, 5> midiValues {}, previousHost {};
     std::array<bool, 5> controlMoved {};
     Machine machine;
+    Gesture gesture;
+    Stereo lastStretch;
+    int64_t printClock = 0;
+    float m(Mo id) const noexcept { return more[static_cast<size_t>(id)]->load(); }
     MonitorFrame monitor;
     int monitorSample = 0, motionSamples = 0;
     double rate = 48000, clock = 0;

@@ -1,4 +1,5 @@
 #include "Machine.h"
+#include "Gesture.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <iostream>
 
@@ -48,6 +49,21 @@ int main()
     advance(18000, {});
     machine.trigger(keep, controls, bpm);
     ok &= require(machine.loopLength == 200, "retrospective one-bar motion loop");
+    {
+        warp::Gesture hand;
+        for (int t = 0; t < 300; ++t) hand.process({t / 300.0f, 1.0f - t / 300.0f}, 480, 48000, true);
+        hand.toggle(1, 120);
+        ok &= require(hand.kept(), "keep loops the morph hand movement");
+        for (int t = 0; t < 30; ++t) hand.process({299 / 300.0f, 1.0f - 299 / 300.0f}, 480, 48000, true);
+        const auto a2 = hand.process({299 / 300.0f, 1.0f - 299 / 300.0f}, 480, 48000, true);
+        for (int t = 0; t < 50; ++t) hand.process({299 / 300.0f, 1.0f - 299 / 300.0f}, 480, 48000, true);
+        const auto b2 = hand.process({299 / 300.0f, 1.0f - 299 / 300.0f}, 480, 48000, true);
+        ok &= require(std::abs(a2.x - b2.x) > 0.1f, "kept morph gesture replays while the hand rests");
+        const auto taken = hand.process({0.1f, 0.9f}, 480, 48000, true);
+        ok &= require(std::abs(taken.x - 0.1f) < 1.0e-6f, "touching morph takes over the kept gesture");
+        hand.toggle(1, 120);
+        ok &= require(!hand.kept(), "second keep releases the gesture");
+    }
     advance(12000, {});
     ok &= require(machine.shownPad.x < 0.8f, "recorded motion controls the reader");
     machine.trigger(keep, controls, bpm);

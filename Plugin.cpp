@@ -1,5 +1,6 @@
 #include "BinaryData.h"
 #include "Machine.h"
+#include "Gesture.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <initializer_list>
 
@@ -130,7 +131,28 @@ public:
                     values[10]->load() > 0.5f, values[11]->load() > 0.5f, axes[4],
                     roundToInt(values[13]->load())};
         // Morph X offsets every base value by its own depth. The old morph mode is fixed to Patch.
-        const auto mx = values[14]->load();
+        const auto queued = commands.exchange(0);
+        const auto bars = 1 << roundToInt(values[7]->load());
+        // KEEP loops the morph hand movement too; the deck keeps looping its own lanes as before.
+        if (queued & keep) gesture.toggle(bars, bpm);
+        if (queued & (demo | live)) gesture.release();
+        const auto hand = gesture.process({values[14]->load(), values[15]->load()}, audio.getNumSamples(), rate, running);
+        shownMorphX.store(hand.x);
+        shownMorphY.store(hand.y);
+        gestureState.store((gesture.kept() ? 1 : 0) | (gesture.takenOver() ? 2 : 0));
+        gestureCursor.store(gesture.cursor());
+        if (gesture.kept() && !gesturePathReady.load())
+        {
+            for (size_t k = 0; k < gesturePath.size(); ++k)
+            {
+                const auto pt = gesture.loopPoint(static_cast<float>(k) / gesturePath.size());
+                gesturePath[k][0].store(pt.x);
+                gesturePath[k][1].store(pt.y);
+            }
+            gesturePathReady.store(true);
+        }
+        if (!gesture.kept()) gesturePathReady.store(false);
+        const auto mx = hand.x;
         const auto morphed = [&]
         {
             c.pad.x = jlimit(0.0f, 1.0f, c.pad.x + values[16]->load() * mx);
@@ -143,11 +165,10 @@ public:
         c.blend = jlimit(0.0f, 1.0f, c.blend + values[21]->load() * mx);
         c.morphMode = 0;
         morphed();
-        const auto queued = commands.exchange(0);
         if (queued & (demo | live)) soloLayer.store(0);
         // An S button wins. Otherwise morph Y walks from the source to the newest print.
         c.solo = soloLayer.load() > 0 ? soloLayer.load()
-                                       : roundToInt(values[15]->load() * static_cast<float>(machine.count));
+                                       : roundToInt(hand.y * static_cast<float>(machine.count));
         shownSolo.store(c.solo);
         machine.trigger(queued, c, bpm);
         if (queued & (demo | live)) freezeLayer.store(0);
@@ -188,7 +209,7 @@ public:
                     switch (event.getNoteNumber())
                     {
                         case 36: machine.trigger(machine.frozen ? freeze : capture, c, bpm); break;
-                        case 37: machine.trigger(keep, c, bpm); break;
+                        case 37: machine.trigger(keep, c, bpm); gesture.toggle(bars, bpm); break;
                         case 38: machine.trigger(print, c, bpm); break;
                         case 39:
                             soloLayer.store(0);
@@ -284,7 +305,10 @@ public:
     std::atomic<unsigned> freezeEvent {0}, tailEvent {0};
     std::atomic<bool> localPlay {false}, hostHold {false}, hasTransport {false}, playing {false};
     std::atomic<int> flags {0}, shownLayer {0}, shownSlice {0};
-    std::atomic<int> freezeLayer {0}, soloLayer {0}, shownSolo {0};
+    std::atomic<int> freezeLayer {0}, soloLayer {0}, shownSolo {0}, gestureState {0};
+    std::atomic<float> shownMorphX {0}, shownMorphY {0}, gestureCursor {0};
+    std::array<std::array<std::atomic<float>, 2>, 64> gesturePath {};
+    std::atomic<bool> gesturePathReady {false};
     std::array<std::array<std::atomic<float>, 16>, 3> discBends {};
     std::atomic<bool> monitorOpen {false};
     std::array<MonitorFrame, 64> monitorFrames {};
@@ -302,6 +326,7 @@ private:
     std::array<float, 5> midiValues {}, previousHost {};
     std::array<bool, 5> controlMoved {};
     Machine machine;
+    Gesture gesture;
     MonitorFrame monitor;
     int monitorSample = 0, motionSamples = 0;
     double rate = 48000, clock = 0;

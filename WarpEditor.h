@@ -395,7 +395,7 @@ private:
     }
     float baseOf(size_t i) const { return norm(warpUI::machines[i].base); }
     float depthOf(size_t i) const { return param(warpUI::machines[i].depth); }
-    float eff(size_t i) const { return jlimit(0.0f, 1.0f, baseOf(i) + depthOf(i) * param("morphX")); }
+    float eff(size_t i) const { return jlimit(0.0f, 1.0f, baseOf(i) + depthOf(i) * p.shownMorphX.load()); }
     String fmt(size_t i) const
     {
         const auto v = eff(i);
@@ -1068,14 +1068,16 @@ private:
         const bool kept = (flags & 2) != 0;
         windowBox(6, 302, 624, 92, "MORPH", "X clean > broken · Y source > newest");
         const int memory = roundToInt(param("memory"));
-        bandChip(412, 304, 54, kept ? "LOOP KEPT" : "KEEP LAST", kept, keepB, "keep: loop the last moves of the deck. touch a control to take over");
+        bandChip(412, 304, 54, kept ? "LOOP KEPT" : "KEEP LAST", kept, keepB, "keep: loop your last morph moves and deck moves. touch to take over, it carries on after");
         static const std::array<const char*, 3> ml {"1", "2", "4"};
         for (int k = 0; k < 3; ++k) bandChip(470 + k * 14, 304, 12, ml[static_cast<size_t>(k)], memory == k, mem0 + k, "loop length in bars for keep");
         bandChip(516, 304, 40, "STOP", false, stopB, "stop: release the kept loop");
         cv.text(kept ? (p.playing.load() ? "LOOP PLAYING" : "LOOP HELD") : "BUFFER LIVE", 624, 310.4f, 9, pal::white, false, 2);
         cv.rect(10, 316, 614, 74, pal::white);
         cv.frame(10, 316, 614, 74, pal::ink);
-        const auto mx = param("morphX"), my = param("morphY");
+        const auto mx = p.shownMorphX.load(), my = p.shownMorphY.load();
+        const auto gst = p.gestureState.load();
+        const bool handKept = (gst & 1) != 0;
         const int top = 319, lh = 9;
         for (size_t i = 0; i < 7; ++i)
         {
@@ -1130,6 +1132,18 @@ private:
             const auto a = trail[(trailHead + k - 1) % trail.size()], c = trail[(trailHead + k) % trail.size()];
             cv.line(fx + a.x * (fw - 1), fy + fh - 1 - a.y * (fh - 1), fx + c.x * (fw - 1), fy + fh - 1 - c.y * (fh - 1), pal::grey);
         }
+        if (handKept && p.gesturePathReady.load())
+        {
+            // the kept hand movement: a red dotted loop, with the playhead running along it
+            Point<float> prev;
+            for (size_t k = 0; k <= p.gesturePath.size(); ++k)
+            {
+                const auto& g = p.gesturePath[k % p.gesturePath.size()];
+                const Point<float> q {fx + g[0].load() * (fw - 1), fy + fh - 1 - g[1].load() * (fh - 1)};
+                if (k > 0) cv.line(prev.x, prev.y, q.x, q.y, pal::red, 2);
+                prev = q;
+            }
+        }
         const int cx = fx + static_cast<int>(mx * (fw - 1)), cy = fy + fh - 1 - static_cast<int>(my * (fh - 1));
         cv.line(cx, fy, cx, fy + fh - 1, pal::red, 1);
         cv.line(fx, cy, fx + fw - 1, cy, pal::red, 1);
@@ -1144,8 +1158,8 @@ private:
         cv.text(solo == 0 ? String("SOURCE") : "P" + String(solo), 620, 349, 10, pal::red, false, 2);
         cv.text("source > newest", rx, 357, 8, pal::dg);
         cv.text("KEEP", rx, 371, 9, pal::dg);
-        cv.text(kept ? String(1 << memory) + " BAR" : String("LIVE"), 620, 371, 10, pal::ink, false, 2);
-        cv.text(p.soloLayer.load() > 0 ? "S button holds Y" : "touch to take over", rx, 379, 8, pal::dg);
+        cv.text(handKept ? String(1 << memory) + " BAR" : String("LIVE"), 620, 371, 10, handKept ? pal::red : pal::ink, false, 2);
+        cv.text(p.soloLayer.load() > 0 ? "S button holds Y" : (gst & 2) != 0 ? "your hand has it" : handKept ? "hand loop playing" : "touch to take over", rx, 379, 8, pal::dg);
     }
 
     void drawStatus()
@@ -1173,7 +1187,7 @@ private:
         }
         if (frameCount % 2 == 0)
         {
-            trail[trailHead] = {param("morphX"), param("morphY")};
+            trail[trailHead] = {p.shownMorphX.load(), p.shownMorphY.load()};
             trailHead = (trailHead + 1) % trail.size();
         }
         p.motionQueue.read(p.motionQueue.getNumReady());

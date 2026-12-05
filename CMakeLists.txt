@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(dvd_warp VERSION 0.5.1 LANGUAGES C CXX)
+project(dvd_warp VERSION 0.6.0 LANGUAGES C CXX)
 
 set(JUCE_SOURCE_DIR "" CACHE PATH "Local JUCE checkout")
 if(JUCE_SOURCE_DIR)

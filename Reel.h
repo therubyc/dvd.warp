@@ -20,51 +20,11 @@ class Reel
 public:
     static constexpr int maxSplices = 32, voiceCount = 8;
 
-    struct Snapshot
-    {
-        double rate = 0;
-        std::vector<Stereo> tape;
-        std::vector<int> splices;
-    };
-
-    Snapshot snapshot() const
-    {
-        Snapshot s;
-        s.rate = rate;
-        s.tape.assign(tape.begin(), tape.begin() + length);
-        s.splices.assign(splices.begin(), splices.begin() + spliceCount);
-        return s;
-    }
-
-    void restore(const Snapshot& s)
-    {
-        if (s.tape.empty() || s.rate <= 0 || tape.empty()) return;
-        const auto ratio = s.rate / rate;
-        length = std::min(static_cast<int>(tape.size()), static_cast<int>(std::floor((s.tape.size() - 1) / ratio)) + 1);
-        for (int k = 0; k < length; ++k)
-        {
-            const auto at = k * ratio;
-            const auto j = static_cast<size_t>(at);
-            const auto f = static_cast<float>(at - static_cast<double>(j));
-            tape[static_cast<size_t>(k)] = s.tape[j] * (1 - f) + s.tape[std::min(j + 1, s.tape.size() - 1)] * f;
-        }
-        clearSplices();
-        for (size_t k = 1; k < s.splices.size() && spliceCount < maxSplices; ++k)
-        {
-            const auto at = static_cast<int>(s.splices[k] / ratio);
-            if (at > 0 && at < length) splices[static_cast<size_t>(spliceCount++)] = at;
-        }
-        recordHead = length;
-    }
-
     void prepare(double sampleRate)
     {
-        // keep the reel across a host re-prepare (offline bounce)
-        const auto kept = tape.empty() ? Snapshot {} : snapshot();
         rate = sampleRate;
         tape.assign(static_cast<size_t>(sampleRate * 60), {});
         erase();
-        restore(kept);
     }
 
     void erase() noexcept

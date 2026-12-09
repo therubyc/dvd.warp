@@ -1352,7 +1352,7 @@ private:
         const String layerName = act == 0 ? String("SOURCE") : "P" + String(act);
         cv.text(captured ? "reading " + layerName + String::fromUTF8("  ·  ") + (follow == 1 ? "WALK  " : follow == 2 ? "SKIP  " : "")
                                + (follow > 0 ? "STEP " : "SECTOR ") + String(step + 1).paddedLeft('0', 2) + " / 16"
-                         : String("ready for input"), 56, 34.6f, 10, pal::white);
+                         : String("live input  ·  warping the last bar as it comes in"), 56, 34.6f, 10, pal::white);
         const bool tail = param("printTail") > 0.5f;
         const int src = roundToInt(param("print"));
         bandChip(392, 28, 44, "FREEZE", p.frozenSpectrum.load() && captured, freezeB, "freeze: hold the spectrum of the selected disc");
@@ -1397,7 +1397,7 @@ private:
         cv.text("SOURCE", 34, 48.8f, 10, pal::white, false, 1);
         reg(10, 41, 48, 11, tag0, "source: the pressed master. click to choose it for freeze");
         if (p.freezeLayer.load() == 0 && captured) cv.rect(60, 45, 3, 3, pal::cyan);
-        cv.text(captured ? "CAPTURED INPUT" : "EMPTY · press CAPTURE or DEMO", 66, 49, 8, pal::ink);
+        cv.text(captured ? "CAPTURED INPUT" : "LIVE · CAPTURE holds it, DEMO loads a loop", 66, 49, 8, pal::ink);
         reg(30, 52, 180, 140, discArea, follow > 0 ? "drag sideways to offset the step" : "drag around the disc to move the reader");
 
         // reader beam from the disc being read

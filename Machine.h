@@ -26,11 +26,87 @@ struct MotionTrace
 
 enum Command : unsigned { capture = 1, freeze = 2, keep = 4, print = 8, demo = 16, live = 32 };
 
+// What has to survive a host re-prepare or a saved session: the source and the printed discs.
+struct DeckSnapshot
+{
+    double rate = 0;
+    bool frozen = false;
+    int count = 0, spare = 4, freezeBuffer = -1;
+    std::array<int, 3> active {1, 2, 3};
+    std::array<std::vector<Stereo>, 5> layers;
+    std::array<std::array<float, 16>, 5> bends {};
+    bool empty() const noexcept { return !frozen && count == 0; }
+};
+
 class Machine
 {
 public:
+    DeckSnapshot snapshot() const
+    {
+        DeckSnapshot s;
+        s.rate = rate;
+        s.frozen = frozen;
+        s.count = count;
+        s.spare = spare;
+        s.freezeBuffer = freezeBuffer;
+        s.active = active;
+        s.bends = printBends;
+        for (size_t i = 0; i < layers.size(); ++i)
+        {
+            const auto& layer = layers[i];
+            const bool used = (i == 0 && frozen) || (i != static_cast<size_t>(spare) && layer.length > 0 && count > 0);
+            if (!used) continue;
+            s.layers[i].resize(static_cast<size_t>(layer.length));
+            for (int k = 0; k < layer.length; ++k) s.layers[i][static_cast<size_t>(k)] = layer.read(k);
+        }
+        return s;
+    }
+
+    // puts a snapshot back, resampled to the current rate
+    void restore(const DeckSnapshot& s)
+    {
+        if (s.empty() || s.rate <= 0) return;
+        const auto ratio = s.rate / rate;
+        for (size_t i = 0; i < layers.size(); ++i)
+        {
+            auto& layer = layers[i];
+            const auto& from = s.layers[i];
+            layer.length = layer.offset = 0;
+            if (from.empty()) continue;
+            const auto length = std::min(static_cast<int>(layer.samples.size()),
+                                         static_cast<int>(std::floor((from.size() - 1) / ratio)) + 1);
+            for (int k = 0; k < length; ++k)
+            {
+                const auto at = k * ratio;
+                const auto j = static_cast<size_t>(at);
+                const auto f = static_cast<float>(at - static_cast<double>(j));
+                const auto& a = from[j];
+                const auto& b = from[std::min(j + 1, from.size() - 1)];
+                layer.samples[static_cast<size_t>(k)] = a * (1 - f) + b * f;
+            }
+            layer.length = length;
+        }
+        count = std::clamp(s.count, 0, 3);
+        spare = std::clamp(s.spare, 1, 4);
+        active = s.active;
+        printBends = s.bends;
+        frozen = s.frozen && layers[0].length >= fftSize;
+        freezeBuffer = -1;
+        if (frozen)
+        {
+            resetReader(smoothedX);
+            const auto source = s.freezeBuffer >= 0 && s.freezeBuffer < 5 && layers[static_cast<size_t>(s.freezeBuffer)].length >= fftSize
+                ? s.freezeBuffer : 0;
+            spectral.capture(layers[static_cast<size_t>(source)], smoothedX);
+            freezeBuffer = source;
+            ++freezeEvent;
+        }
+    }
+
     void prepare(double newRate)
     {
+        // a host re-prepares before every offline bounce: keep what was captured and printed
+        const auto kept = layers[0].samples.empty() ? DeckSnapshot {} : snapshot();
         rate = newRate;
         auto capacity = static_cast<size_t>(std::ceil(16 * rate));
         for (auto& layer : layers)
@@ -71,6 +147,7 @@ public:
         wasRunning = true;
         runMix = 1;
         lastWet = {};
+        restore(kept);
     }
 
     void seek() noexcept
@@ -274,7 +351,16 @@ public:
             shownPad = position;
         }
         clock = (clock + 1) % std::max(1, static_cast<int>(std::round(rate / 100.0)));
-        if (!frozen) { lastWet = input; return input; }
+        // not captured: the machine reads a rolling window of the live input, like a tape delay
+        const bool live = !frozen;
+        if (live)
+        {
+            if (filled < static_cast<int>(rate * 0.25)) { lastWet = input; return input; }
+            auto& window = layers[0];
+            const auto size = static_cast<int>(window.samples.size());
+            window.length = std::min(filled, std::min(size, static_cast<int>(std::round(rate * 240 / bpm))));
+            window.offset = (write + size - window.length) % size;
+        }
 
         const auto ramp = static_cast<float>(1.0 / std::max(1.0, rate * 0.008));
         if (!running)
@@ -314,7 +400,8 @@ public:
         shownSmear = position.smear;
         const auto halfWindow = std::min(512, source.length / 4);
         const auto cycle = source.length - halfWindow;
-        scan += speed;
+        const bool rolling = live && buffer == 0;
+        scan += rolling ? speed - 1.0f : speed;
         if (std::abs(scan) >= cycle) scan = std::fmod(scan, cycle);
         auto head = cycle * (smoothedX + bend) + scan;
         head -= std::floor(head / cycle) * cycle;
@@ -349,7 +436,7 @@ public:
         }
         sourceGain += (sourceTarget - sourceGain) * 0.0025f;
         spectralGain += (spectralTarget - spectralGain) * 0.0025f;
-        const auto dry = reader * sourceGain + haze * spectralGain;
+        const auto dry = rolling ? reader : reader * sourceGain + haze * spectralGain;
         const auto tail = diffusion.process(dry, position.smear, secondsPerStep);
         diffusion.analyse(tail);
         const auto result = dry * (1.0f - 0.48f * position.smear) + tail * position.smear;

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "Machine.h"
 #include "Gesture.h"
 #include "Reel.h"
@@ -352,6 +353,63 @@ int main()
     juce::MemoryBlock state;
     plugin->getStateInformation(state);
     ok &= require(state.getSize() > 0, "plugin reports parameter state");
+    {
+        // a host re-prepares before an offline bounce: the captured disc must still play afterwards
+        const auto playSilence = [&](juce::AudioProcessor& target, int blocks)
+        {
+            double peak = 0;
+            juce::MidiBuffer none;
+            for (int n = 0; n < blocks; ++n)
+            {
+                testPlayHead.position.setPpqPosition(16.0 + n * 128 * bpm / (60 * rate));
+                block.clear();
+                target.processBlock(block, none);
+                if (n > blocks / 2) peak = std::max(peak, static_cast<double>(block.getMagnitude(0, 128)));
+            }
+            return peak;
+        };
+        plugin->releaseResources();
+        plugin->prepareToPlay(rate, 128);
+        ok &= require(playSilence(*plugin, 64) > 0.01, "captured disc survives a re-prepare (bounce)");
+        juce::MemoryBlock saved;
+        plugin->getStateInformation(saved);
+        const juce::String marker("DVWA");
+        ok &= require(saved.toString().contains(marker) || std::search(static_cast<const char*>(saved.getData()),
+                          static_cast<const char*>(saved.getData()) + saved.getSize(), "DVWA", "DVWA" + 4)
+                          != static_cast<const char*>(saved.getData()) + saved.getSize(), "session state carries the captured audio");
+        std::unique_ptr<juce::AudioProcessor> reopened(createPluginFilter());
+        reopened->setPlayHead(&testPlayHead);
+        reopened->setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+        reopened->prepareToPlay(rate, 128);
+        ok &= require(playSilence(*reopened, 64) > 0.01, "reopened session plays the saved disc");
+    }
+    {
+        // never captured: the live input is warped directly, not passed through
+        std::unique_ptr<juce::AudioProcessor> live(createPluginFilter());
+        live->setPlayHead(&testPlayHead);
+        live->prepareToPlay(rate, 128);
+        juce::MidiBuffer none;
+        double difference = 0, energy = 0;
+        for (int n = 0; n < 600; ++n)
+        {
+            testPlayHead.position.setPpqPosition(n * 128 * bpm / (60 * rate));
+            for (int i = 0; i < 128; ++i)
+            {
+                const auto v = 0.3f * std::sin(tau * (n * 128 + i) * 220 / rate) * (((n * 128 + i) / 6000) % 2 == 0 ? 1.0f : 0.0f);
+                block.setSample(0, i, static_cast<float>(v));
+                block.setSample(1, i, static_cast<float>(v));
+            }
+            juce::AudioBuffer<float> dry(block);
+            live->processBlock(block, none);
+            if (n > 300)
+                for (int i = 0; i < 128; ++i)
+                {
+                    difference += std::abs(block.getSample(0, i) - dry.getSample(0, i));
+                    energy += std::abs(block.getSample(0, i));
+                }
+        }
+        ok &= require(energy > 10 && difference > 10, "live input is warped without a capture");
+    }
     if (auto* editor = plugin->createEditorIfNeeded())
     {
         std::unique_ptr<juce::AudioProcessorEditor> ownedEditor(editor);

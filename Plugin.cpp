@@ -109,11 +109,21 @@ public:
     {
         rate = sampleRate;
         clock = 0;
-        reel.prepare(sampleRate);
-        stretch.prepare(sampleRate);
         hadHostBeat = wasPlaying = false;
         controlMoved.fill(false);
-        machine.prepare(sampleRate);
+        {
+            const SpinLock::ScopedLockType lock(audioLock);
+            machine.prepare(sampleRate);
+            reel.prepare(sampleRate);
+            stretch.prepare(sampleRate);
+            if (pending != nullptr)
+            {
+                machine.restore(pending->deck);
+                reel.restore(pending->tape);
+                pending.reset();
+            }
+            prepared = true;
+        }
     }
     void releaseResources() override {}
     bool isBusesLayoutSupported(const BusesLayout& buses) const override
@@ -126,6 +136,8 @@ public:
     void processBlock(AudioBuffer<float>& audio, MidiBuffer& midi) override
     {
         ScopedNoDenormals noDenormals;
+        const SpinLock::ScopedTryLockType lock(audioLock);
+        if (!lock.isLocked()) { audio.clear(); return; }
         const auto* playhead = getPlayHead();
         const auto host = wrapperType == wrapperType_Standalone || playhead == nullptr
             ? Optional<AudioPlayHead::PositionInfo>{} : playhead->getPosition();
@@ -349,14 +361,104 @@ public:
 
     bool hasEditor() const override { return true; }
     AudioProcessorEditor* createEditor() override;
+    // Session state = parameters (as before) followed by the captured and printed audio and the reel,
+    // so a saved set or a bounce finds the discs where they were.
     void getStateInformation(MemoryBlock& data) override
     {
         if (auto xml = state.copyState().createXml()) copyXmlToBinary(*xml, data);
+        DeckSnapshot deck;
+        Reel::Snapshot tape;
+        {
+            const SpinLock::ScopedLockType lock(audioLock);
+            deck = machine.snapshot();
+            tape = reel.snapshot();
+        }
+        if (deck.empty() && tape.tape.empty()) return;
+        MemoryOutputStream out(data, true);
+        const auto xmlBytes = static_cast<int64>(data.getSize());
+        MemoryBlock packed;
+        {
+            MemoryOutputStream raw(packed, false);
+            GZIPCompressorOutputStream zip(raw, 6);
+            const auto writeAudio = [&](const std::vector<Stereo>& audio)
+            {
+                zip.writeInt(static_cast<int>(audio.size()));
+                for (const auto& v : audio)
+                {
+                    zip.writeShort(static_cast<short>(jlimit(-32767.0f, 32767.0f, v.l * 32767.0f)));
+                    zip.writeShort(static_cast<short>(jlimit(-32767.0f, 32767.0f, v.r * 32767.0f)));
+                }
+            };
+            zip.writeDouble(deck.rate);
+            zip.writeBool(deck.frozen);
+            zip.writeInt(deck.count);
+            zip.writeInt(deck.spare);
+            zip.writeInt(deck.freezeBuffer);
+            for (auto a : deck.active) zip.writeInt(a);
+            for (const auto& b : deck.bends) for (auto v : b) zip.writeFloat(v);
+            for (const auto& layer : deck.layers) writeAudio(layer);
+            zip.writeDouble(tape.rate);
+            zip.writeInt(static_cast<int>(tape.splices.size()));
+            for (auto k : tape.splices) zip.writeInt(k);
+            writeAudio(tape.tape);
+            zip.flush();
+        }
+        out.write("DVWA", 4);
+        out.writeInt64(xmlBytes);
+        out.writeInt(1);
+        out.writeInt64(static_cast<int64>(packed.getSize()));
+        out.write(packed.getData(), packed.getSize());
     }
     void setStateInformation(const void* data, int bytes) override
     {
         if (auto xml = getXmlFromBinary(data, bytes))
             if (xml->hasTagName(state.state.getType())) state.replaceState(ValueTree::fromXml(*xml));
+        // the audio block sits after the parameter block; older sessions simply end here
+        const auto* base = static_cast<const char*>(data);
+        int64 at = -1;
+        for (int64 i = 8; i + 24 <= bytes; ++i)
+            if (std::memcmp(base + i, "DVWA", 4) == 0) { at = i; break; }
+        if (at < 0) return;
+        MemoryInputStream header(base + at + 4, static_cast<size_t>(bytes - at - 4), false);
+        header.readInt64();
+        if (header.readInt() != 1) return;
+        const auto size = header.readInt64();
+        if (size <= 0 || at + 24 + size > bytes) return;
+        MemoryInputStream raw(base + at + 24, static_cast<size_t>(size), false);
+        GZIPDecompressorInputStream zip(raw);
+        const auto readAudio = [&](std::vector<Stereo>& audio)
+        {
+            const auto n = zip.readInt();
+            if (n <= 0 || n > 48000 * 8 * 120) return;
+            audio.resize(static_cast<size_t>(n));
+            for (auto& v : audio)
+            {
+                v.l = zip.readShort() / 32767.0f;
+                v.r = zip.readShort() / 32767.0f;
+            }
+        };
+        auto loaded = std::make_unique<Loaded>();
+        auto& deck = loaded->deck;
+        deck.rate = zip.readDouble();
+        deck.frozen = zip.readBool();
+        deck.count = zip.readInt();
+        deck.spare = zip.readInt();
+        deck.freezeBuffer = zip.readInt();
+        for (auto& a : deck.active) a = std::clamp(zip.readInt(), 0, 4);
+        for (auto& b : deck.bends) for (auto& v : b) v = zip.readFloat();
+        for (auto& layer : deck.layers) readAudio(layer);
+        auto& tape = loaded->tape;
+        tape.rate = zip.readDouble();
+        const auto splices = std::clamp(zip.readInt(), 0, Reel::maxSplices);
+        for (int k = 0; k < splices; ++k) tape.splices.push_back(zip.readInt());
+        readAudio(tape.tape);
+        if (prepared)
+        {
+            const SpinLock::ScopedLockType lock(audioLock);
+            machine.restore(deck);
+            reel.restore(tape);
+        }
+        else pending = std::move(loaded);
     }
 
     AudioProcessorValueTreeState state {*this, nullptr, "DVD_WARP", layout()};
@@ -402,6 +504,10 @@ private:
     std::array<bool, 5> controlMoved {};
     Machine machine;
     Gesture gesture;
+    struct Loaded { DeckSnapshot deck; Reel::Snapshot tape; };
+    std::unique_ptr<Loaded> pending;
+    SpinLock audioLock;
+    bool prepared = false;
     Stereo lastStretch;
     int64_t printClock = 0;
     float m(Mo id) const noexcept { return more[static_cast<size_t>(id)]->load(); }

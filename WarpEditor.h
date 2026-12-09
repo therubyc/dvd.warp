@@ -281,11 +281,12 @@ public:
         const auto q = grid(e.position);
         dragId = 0;
         const auto flags = p.flags.load();
-        const bool captured = (flags & 1) != 0;
+        // the live input counts as a source too: freeze, print and the discs work before CAPTURE
+        const bool captured = (flags & 1) != 0 || p.liveSource.load();
         const int prints = captured ? flags >> 3 : 0;
         if (id >= follow0 && id < follow0 + 3) setChoice("follow", id - follow0);
         else if (id == alignB && roundToInt(param("follow")) == 2) setChoice("align", param("align") > 0.5f ? 0 : 1);
-        else if (id == captureB && !captured) p.commands.fetch_or(capture);
+        else if (id == captureB && (flags & 1) == 0) p.commands.fetch_or(capture);
         else if (id == demoB) p.commands.fetch_or(demo);
         else if (id == liveB) p.commands.fetch_or(live);
         else if (id == playB)
@@ -923,7 +924,7 @@ private:
     {
         using namespace warpUI;
         const auto flags = p.flags.load();
-        const bool captured = (flags & 1) != 0;
+        const bool captured = (flags & 1) != 0 || p.liveSource.load();
         const int prints = captured ? flags >> 3 : 0;
         windowBox(6, 26, 624, 272, "OVERVIEW", "connect sounds and machines · or just warp");
         measuring(10, 40, 616, 254);
@@ -1325,7 +1326,7 @@ private:
         const bool captured = (p.flags.load() & 1) != 0;
         button(244, 6, 56, captured ? "SOURCE HELD" : "CAPTURE", captured ? 3 : 2, captureB, "capture: hold up to four beats of input on the source disc");
         button(306, 6, 30, "DEMO", 0, demoB, "demo: load the demo loop onto the source disc");
-        button(342, 6, 56, "BACK TO INPUT", 0, liveB, "back to input: empty the source and listen to the input again");
+        button(342, 6, 56, "BACK TO INPUT", 0, liveB, "back to input: empty the source and warp the live input again");
         static const std::array<const char*, 4> tabs {"OVERVIEW", "WARP", "REEL", "STRETCH"};
         static const std::array<int, 4> tx {404, 450, 480, 510}, tw {44, 28, 28, 36};
         for (int k = 0; k < 4; ++k)
@@ -1342,7 +1343,7 @@ private:
     {
         using namespace warpUI;
         const auto flags = p.flags.load();
-        const bool captured = (flags & 1) != 0, printing = (flags & 4) != 0;
+        const bool held = (flags & 1) != 0, captured = held || p.liveSource.load(), printing = (flags & 4) != 0;
         const int prints = captured ? flags >> 3 : 0;
         const int follow = roundToInt(param("follow"));
         const int act = std::clamp(p.shownLayer.load(), 0, 3);
@@ -1397,7 +1398,7 @@ private:
         cv.text("SOURCE", 34, 48.8f, 10, pal::white, false, 1);
         reg(10, 41, 48, 11, tag0, "source: the pressed master. click to choose it for freeze");
         if (p.freezeLayer.load() == 0 && captured) cv.rect(60, 45, 3, 3, pal::cyan);
-        cv.text(captured ? "CAPTURED INPUT" : "EMPTY · press CAPTURE or DEMO", 66, 49, 8, pal::ink);
+        cv.text(held ? "CAPTURED INPUT" : captured ? "LIVE INPUT · CAPTURE holds it" : "WAITING FOR INPUT · or DEMO", 66, 49, 8, pal::ink);
         reg(30, 52, 180, 140, discArea, follow > 0 ? "drag sideways to offset the step" : "drag around the disc to move the reader");
 
         // reader beam from the disc being read
@@ -1692,7 +1693,7 @@ private:
 
         // XY morph field
         const int fx = padX, fy = padY, fw = padW, fh = padH;
-        const int prints = (flags & 1) != 0 ? flags >> 3 : 0;
+        const int prints = (flags & 1) != 0 || p.liveSource.load() ? flags >> 3 : 0;
         for (int b = 0; b < 4; ++b)
         {
             const int y = fy + fh - (b + 1) * fh / 4;

@@ -1,4 +1,4 @@
-# dvd.warp · Prototype 0.4.0
+# dvd.warp · Prototype 0.6.1
 
 Stereo audio effect with VST3 and Standalone builds for Windows, macOS, and Linux. The DVD has a source and three printed generations. A moving reader and a frozen spectrum share the source. The spectrum's amplitude can warp the reader position. The Follow mode plays sixteenths across generations.
 
@@ -45,13 +45,13 @@ Pausing holds the reader, steps, motion playback and the current print. The proc
 
 ## First session
 
-1. Open the Standalone app, click **DEMO**, then click **PLAY**. Turn down the monitor level if needed. In a DAW you can also insert the VST3 on an audio track, play a short source, then click **CAPTURE** to retain up to four beats of incoming sound.
+1. Open the Standalone app, click **DEMO**, then click **PLAY**. Turn down the monitor level if needed. In a DAW you can also insert the VST3 on an audio track, play a short source, then click **CAPTURE** to retain up to four beats of incoming sound. Before CAPTURE the source disc is the last bar of live input, rolling along with it: the reader, Follow, FREEZE and PRINT already work on the input.
 2. Drag on the record to move the reader through its current source. Drag the RATE drawing to change direction or stop the reader at the centre. **FREEZE** captures three frequency bands from nearby points on the selected row, centred around X. Click a source or print row to select it for the next freeze.
 3. Drag the **MORPH** drawing with PATCH and SPECTRUM > POSITION selected while playing. This changes how strongly the spectrum moves the reader. **BASE BLEND** controls how much of each you hear when the Blend destination is inactive.
 4. Perform a motion and press **KEEP LAST**. The most recent one, two or four four-beat bars are buffered continuously. Touch the pad to take over, then leave it still for the loop to return. Press **STOP REPLAY** to stop the loop. The buffer runs with the transport stopped, too.
 5. Under **WRITE HEAD**, pick **SPEC** and click **PRINT**. The next four beats are recorded. Repeat with **READ** or **MIX** to create a different layer. A second press finishes early once at least 1,024 samples have been recorded. On the fourth print the oldest print is replaced.
 6. Set **FOLLOW** to **Walk** or **Skip**. Walk advances across the 16 cells while rotating between available layers. Skip chooses a different layer/cell pair on every sixteenth. Enable **ALIGN** in Skip to keep the sixteenth from the source grid and change the layer. The highlighted sector and the step readout show the destination. Raise **SPLICE** to overlap the old read head with the next one.
-7. Print the result again with **Mix** and play the new generation back through Follow. **BACK TO INPUT** resumes input capture.
+7. Print the result again with **Mix** and play the new generation back through Follow. **BACK TO INPUT** returns the source disc to the rolling live input.
 
 In Follow, pad X offsets the reader by up to two cells either way. Y changes playback speed and pitch inside the slice and reverses below the centre. The next slice still starts on the host's sixteenth-note clock. **KEEP** replays these moves as well. **READER / SPECTRUM** stays active, so turn toward Reader to isolate the slice performance or toward Spectrum to hear the background texture.
 
@@ -82,7 +82,7 @@ MIDI must reach the plugin. In a host, Time, Rate and Interference can also be m
 
 ## Prototype limits
 
-- Parameters are saved with the host project. Captured audio, printed layers and motion history live in memory during the session.
+- Parameters, the captured source, printed layers, the frozen spectrum's origin, the kept motion loop and the REEL tape are saved with the host project, and survive bounces, freezes and sample-rate changes. A full one-minute reel adds about 23 MB to the project.
 - The prototype has two selectable machine connections. Follow mode works across the source and actual printed buffers. Each is mapped over 16 cells, so a short capture or print plays stretched to the grid by resampling.
 - The motion recorder samples XY and both performance faders at roughly 100 Hz and uses the tempo at Keep to choose the history window. Motion playback retains its recorded speed. Follow tracks the host's quarter-note timeline while playing and holds when paused.
 - Spectral Freeze is a held spectral texture. Extreme stretch and a general-purpose patchbay are later engines.

@@ -77,6 +77,94 @@ enum class Mo : size_t { reelIn, stretchIn, lvWarp, lvReel, lvStretch, amWarp, a
                          sFactor, sWindow, sSpread, sHold, dsFactor, dsWindow, dsSpread };
 enum : unsigned { reelRec = 64, reelSplice = 128, reelClear = 256, reelErase = 512 };
 
+// Held audio (captured source, prints, kept motion, reel tape) travels in the plugin state after
+// the parameter XML, so a bounce, a freeze or a reopened project still has what was captured.
+constexpr int audioMagic = 0x41445644, audioVersion = 1;
+constexpr size_t maxHeldFrames = 384000 * 64;
+
+void writeFrames(MemoryOutputStream& out, const std::vector<Stereo>& frames)
+{
+    out.writeInt(static_cast<int>(frames.size()));
+    out.write(frames.data(), frames.size() * sizeof(Stereo));
+}
+
+bool readFrames(MemoryInputStream& in, std::vector<Stereo>& frames)
+{
+    const auto n = in.readInt();
+    if (n < 0 || static_cast<size_t>(n) > maxHeldFrames
+        || in.getNumBytesRemaining() < static_cast<int64>(static_cast<size_t>(n) * sizeof(Stereo))) return false;
+    frames.resize(static_cast<size_t>(n));
+    return n == 0 || in.read(frames.data(), static_cast<int>(static_cast<size_t>(n) * sizeof(Stereo)))
+                         == static_cast<int>(static_cast<size_t>(n) * sizeof(Stereo));
+}
+
+void writeHeld(MemoryBlock& block, const MachineState& m, const ReelState& r)
+{
+    static_assert(sizeof(Stereo) == 2 * sizeof(float) && sizeof(Move) == 5 * sizeof(float));
+    MemoryOutputStream out(block, false);
+    out.writeInt(audioMagic);
+    out.writeInt(audioVersion);
+    out.writeDouble(m.rate);
+    out.writeBool(m.frozen);
+    out.writeInt(m.count);
+    out.writeInt(m.freezeRow);
+    writeFrames(out, m.source);
+    for (int k = 0; k < m.count; ++k)
+    {
+        writeFrames(out, m.prints[static_cast<size_t>(k)]);
+        out.write(m.bends[static_cast<size_t>(k)].data(), sizeof(m.bends[0]));
+    }
+    out.writeInt(static_cast<int>(m.loop.size()));
+    out.write(m.loop.data(), m.loop.size() * sizeof(Move));
+    out.writeDouble(r.rate);
+    writeFrames(out, r.tape);
+    out.writeInt(static_cast<int>(r.splices.size()));
+    for (const auto splice : r.splices) out.writeInt(splice);
+}
+
+bool readHeld(const void* data, size_t bytes, MachineState& m, ReelState& r)
+{
+    MemoryInputStream in(data, bytes, false);
+    if (in.readInt() != audioMagic || in.readInt() != audioVersion) return false;
+    m.rate = in.readDouble();
+    m.frozen = in.readBool();
+    m.count = in.readInt();
+    m.freezeRow = in.readInt();
+    if (!(m.rate > 1000 && m.rate < 1.0e6) || m.count < 0 || m.count > 3 || !readFrames(in, m.source)) return false;
+    for (int k = 0; k < m.count; ++k)
+    {
+        if (!readFrames(in, m.prints[static_cast<size_t>(k)])) return false;
+        if (in.read(m.bends[static_cast<size_t>(k)].data(), sizeof(m.bends[0])) != static_cast<int>(sizeof(m.bends[0]))) return false;
+    }
+    const auto moves = in.readInt();
+    if (moves < 0 || moves > 10000 || in.getNumBytesRemaining() < static_cast<int64>(static_cast<size_t>(moves) * sizeof(Move))) return false;
+    m.loop.resize(static_cast<size_t>(moves));
+    if (moves > 0) in.read(m.loop.data(), static_cast<int>(static_cast<size_t>(moves) * sizeof(Move)));
+    m.loopLength = moves;
+    r.rate = in.readDouble();
+    if (!(r.rate > 1000 && r.rate < 1.0e6) || !readFrames(in, r.tape)) return false;
+    const auto splices = in.readInt();
+    if (splices < 0 || splices > Reel::maxSplices) return false;
+    r.splices.resize(static_cast<size_t>(splices));
+    for (auto& splice : r.splices) splice = in.readInt();
+    return true;
+}
+
+// Seqlock reader: copy while the audio thread runs, retry if it changed the held audio meanwhile.
+template <typename State, typename Source>
+bool copyConsistent(const Source& source, State& out, uint32_t& seen)
+{
+    for (int attempt = 0; attempt < 50; ++attempt)
+    {
+        const auto before = source.version().load(std::memory_order_acquire);
+        if (before & 1u) { Thread::yield(); continue; }
+        out = source.snapshot();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (source.version().load(std::memory_order_relaxed) == before) { seen = before; return true; }
+    }
+    return false;
+}
+
 // The audio thread publishes bounded snapshots. FFT and drawing stay on the UI thread.
 struct MonitorFrame
 {
@@ -107,6 +195,7 @@ public:
     void changeProgramName(int, const String&) override {}
     void prepareToPlay(double sampleRate, int) override
     {
+        const ScopedLock held(stateLock);
         rate = sampleRate;
         clock = 0;
         reel.prepare(sampleRate);
@@ -114,6 +203,11 @@ public:
         hadHostBeat = wasPlaying = false;
         controlMoved.fill(false);
         machine.prepare(sampleRate);
+        {
+            const SpinLock::ScopedLockType pending(pendingLock);
+            applyPending();
+        }
+        prepared = true;
     }
     void releaseResources() override {}
     bool isBusesLayoutSupported(const BusesLayout& buses) const override
@@ -126,6 +220,11 @@ public:
     void processBlock(AudioBuffer<float>& audio, MidiBuffer& midi) override
     {
         ScopedNoDenormals noDenormals;
+        if (pendingReady.load(std::memory_order_acquire))
+        {
+            const SpinLock::ScopedTryLockType pending(pendingLock);
+            if (pending.isLocked()) applyPending();
+        }
         const auto* playhead = getPlayHead();
         const auto host = wrapperType == wrapperType_Standalone || playhead == nullptr
             ? Optional<AudioPlayHead::PositionInfo>{} : playhead->getPosition();
@@ -343,6 +442,7 @@ public:
                         static_cast<int>(sector)), std::memory_order_relaxed);
         shownLayer.store(machine.shownLayer);
         shownSlice.store(machine.shownSlice);
+        liveSource.store(machine.liveSource());
         flags.store((machine.frozen ? 1 : 0) | (machine.loopLength > 0 ? 2 : 0)
                      | (machine.printing ? 4 : 0) | (machine.count << 3));
     }
@@ -352,11 +452,50 @@ public:
     void getStateInformation(MemoryBlock& data) override
     {
         if (auto xml = state.copyState().createXml()) copyXmlToBinary(*xml, data);
+        else return;
+        const ScopedLock held(stateLock);
+        {
+            // Loaded but not played yet: hand back exactly what was loaded.
+            const SpinLock::ScopedLockType pending(pendingLock);
+            if (pendingReady.load())
+            {
+                data.append(pendingBlob.getData(), pendingBlob.getSize());
+                return;
+            }
+        }
+        if (!prepared) return;
+        const auto key = (static_cast<uint64>(machine.version().load()) << 32) | reel.version().load();
+        if (key != cachedKey || reel.isRecording() || cachedHeld.isEmpty())
+        {
+            MachineState m;
+            ReelState r;
+            uint32_t mv = 0, rv = 0;
+            if (copyConsistent(machine, m, mv) && copyConsistent(reel, r, rv))
+            {
+                cachedHeld.reset();
+                writeHeld(cachedHeld, m, r);
+                cachedKey = (static_cast<uint64>(mv) << 32) | rv;
+            }
+        }
+        data.append(cachedHeld.getData(), cachedHeld.getSize());
     }
     void setStateInformation(const void* data, int bytes) override
     {
         if (auto xml = getXmlFromBinary(data, bytes))
             if (xml->hasTagName(state.state.getType())) state.replaceState(ValueTree::fromXml(*xml));
+        if (bytes <= 8 || ByteOrder::littleEndianInt(data) != 0x21324356) return;
+        const auto start = 9 + static_cast<size_t>(ByteOrder::littleEndianInt(addBytesToPointer(data, 4)));
+        if (start >= static_cast<size_t>(bytes)) return; // a state from before 0.6.1: keep what is held
+        const auto* held = addBytesToPointer(data, start);
+        const auto size = static_cast<size_t>(bytes) - start;
+        MachineState m;
+        ReelState r;
+        if (!readHeld(held, size, m, r)) return;
+        const SpinLock::ScopedLockType pending(pendingLock);
+        pendingMachine = std::move(m);
+        pendingReel = std::move(r);
+        pendingBlob.replaceAll(held, size);
+        pendingReady.store(true, std::memory_order_release);
     }
 
     AudioProcessorValueTreeState state {*this, nullptr, "DVD_WARP", layout()};
@@ -374,7 +513,7 @@ public:
     std::atomic<int> freezeLayer {0}, soloLayer {0}, shownSolo {0}, gestureState {0};
     std::atomic<float> shownMorphX {0}, shownMorphY {0}, gestureCursor {0};
     std::array<std::array<std::atomic<float>, 2>, 64> gesturePath {};
-    std::atomic<bool> gesturePathReady {false};
+    std::atomic<bool> gesturePathReady {false}, liveSource {false};
     // REEL and STRETCH live next to the warp machine; the editor only reads them for drawing
     Reel reel;
     Stretch stretch;
@@ -406,6 +545,22 @@ private:
     int64_t printClock = 0;
     float m(Mo id) const noexcept { return more[static_cast<size_t>(id)]->load(); }
     MonitorFrame monitor;
+    // prepareToPlay and getStateInformation never overlap; the audio thread only try-locks pendingLock.
+    CriticalSection stateLock;
+    SpinLock pendingLock;
+    std::atomic<bool> pendingReady {false};
+    MachineState pendingMachine;
+    ReelState pendingReel;
+    MemoryBlock pendingBlob, cachedHeld;
+    uint64 cachedKey = ~uint64 {};
+    bool prepared = false;
+    void applyPending()
+    {
+        if (!pendingReady.load(std::memory_order_acquire)) return;
+        machine.restore(pendingMachine);
+        reel.restore(pendingReel);
+        pendingReady.store(false, std::memory_order_release);
+    }
     int monitorSample = 0, motionSamples = 0;
     double rate = 48000, clock = 0;
     bool hadHostBeat = false, wasPlaying = false;

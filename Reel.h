@@ -15,6 +15,13 @@ struct ReelControls
     float gene = 0.55f, slide = 0.2f, speed = 0.75f, morph = 0.25f, organize = 0, sos = 1;
 };
 
+struct ReelState
+{
+    double rate = 0;
+    std::vector<Stereo> tape;
+    std::vector<int> splices;
+};
+
 class Reel
 {
 public:
@@ -22,30 +29,61 @@ public:
 
     void prepare(double sampleRate)
     {
+        // Kept across prepareToPlay, so a bounce or freeze still hears the recorded reel.
+        ReelState kept;
+        if (length > 0) kept = snapshot();
+        const ContentEdit edit(edits);
         rate = sampleRate;
         tape.assign(static_cast<size_t>(sampleRate * 60), {});
-        erase();
+        clear();
+        if (!kept.tape.empty()) load(kept);
     }
+
+    // Message thread only; pair it with version().
+    ReelState snapshot() const
+    {
+        ReelState s;
+        s.rate = rate;
+        const auto used = std::clamp(length, 0, static_cast<int>(tape.size()));
+        s.tape.assign(tape.begin(), tape.begin() + used);
+        s.splices.assign(splices.begin(), splices.begin() + std::clamp(spliceCount, 1, maxSplices));
+        return s;
+    }
+
+    void restore(const ReelState& s) noexcept
+    {
+        const ContentEdit edit(edits);
+        load(s);
+    }
+
+    const std::atomic<uint32_t>& version() const noexcept { return edits; }
 
     void erase() noexcept
     {
+        const ContentEdit edit(edits);
+        clear();
+    }
+
+    void clear() noexcept
+    {
         length = recordHead = 0;
         recording = false;
-        clearSplices();
+        splices.fill(0);
+        spliceCount = 1;
         for (auto& v : voices) v.active = false;
         countdown = 0;
     }
-    void clearSplices() noexcept { splices.fill(0); spliceCount = 1; }
+    void clearSplices() noexcept { const ContentEdit edit(edits); splices.fill(0); spliceCount = 1; }
 
     void setRecording(bool on) noexcept
     {
         if (on && !recording) { recordHead = length > 0 ? playHead() : 0; envelope = slow = 0; sinceCut = 0; }
-        recording = on;
+        if (on != recording) { const ContentEdit edit(edits); recording = on; }
     }
     bool isRecording() const noexcept { return recording; }
 
     // a new splice where the gene is playing right now
-    void addSplice() noexcept { if (length > 0) insertSplice(playHead()); }
+    void addSplice() noexcept { if (length > 0) { const ContentEdit edit(edits); insertSplice(playHead()); } }
 
     Stereo process(Stereo in, const ReelControls& c, bool running) noexcept
     {
@@ -118,7 +156,7 @@ private:
             slow += (level - slow) * 0.0004f;
             ++sinceCut;
             if (envelope > 0.05f && envelope > slow * 4 && sinceCut > rate * 0.15) { insertSplice(length - 1); sinceCut = 0; }
-            if (length == size) recording = false;
+            if (length == size) { const ContentEdit edit(edits); recording = false; }
             return;
         }
         // sound on sound over the existing reel: sos keeps the old tape, the rest is the new input
@@ -134,6 +172,20 @@ private:
             if (std::abs(splices[static_cast<size_t>(k)] - position) < rate * 0.03) return;
         splices[static_cast<size_t>(spliceCount++)] = position;
         std::sort(splices.begin(), splices.begin() + spliceCount);
+    }
+
+    void load(const ReelState& s) noexcept
+    {
+        clear();
+        const auto ratio = s.rate > 0 ? rate / s.rate : 1.0;
+        length = resampleInto(s.tape, ratio, tape);
+        spliceCount = 1;
+        splices.fill(0);
+        for (size_t k = 1; k < s.splices.size() && spliceCount < maxSplices; ++k)
+        {
+            const auto position = static_cast<int>(std::lround(s.splices[k] * ratio));
+            if (position > 0 && position < length) splices[static_cast<size_t>(spliceCount++)] = position;
+        }
     }
 
     int playHead() const noexcept { return std::clamp(static_cast<int>(lastPosition), 0, std::max(0, length - 1)); }
@@ -188,6 +240,7 @@ private:
     }
 
     std::vector<Stereo> tape;
+    std::atomic<uint32_t> edits {0};
     std::array<int, maxSplices> splices {};
     std::array<Voice, voiceCount> voices {};
     double rate = 48000, lastPosition = 0;

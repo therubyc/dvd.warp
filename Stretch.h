@@ -25,6 +25,13 @@ public:
 
     void prepare(double sampleRate)
     {
+        // Same rate again (a bounce or freeze): keep the tape so HOLD still has its surface.
+        if (sampleRate == rate && !tape.empty())
+        {
+            for (auto& o : output) std::fill(o.begin(), o.end(), 0.0f);
+            outPos = hopLeft = order = 0;
+            return;
+        }
         rate = sampleRate;
         tape.assign(static_cast<size_t>(sampleRate * 20), {});
         for (int o = minOrder; o <= maxOrder; ++o) ffts[static_cast<size_t>(o - minOrder)] = std::make_unique<juce::dsp::FFT>(o);

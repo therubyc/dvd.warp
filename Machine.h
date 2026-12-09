@@ -26,11 +26,29 @@ struct MotionTrace
 
 enum Command : unsigned { capture = 1, freeze = 2, keep = 4, print = 8, demo = 16, live = 32 };
 
+// Everything the machine holds that a player would miss: the captured source, the prints,
+// the frozen spectrum's origin and the kept motion loop. Survives prepareToPlay and project reloads.
+struct MachineState
+{
+    double rate = 0;
+    bool frozen = false;
+    int count = 0, freezeRow = -1, loopLength = 0;
+    std::vector<Stereo> source;
+    std::array<std::vector<Stereo>, 3> prints;
+    std::array<std::array<float, 16>, 3> bends {};
+    std::vector<Move> loop;
+    bool empty() const noexcept { return source.empty() && count == 0 && loopLength == 0; }
+};
+
 class Machine
 {
 public:
-    void prepare(double newRate)
+    void prepare(double newRate, bool keepHeld = true)
     {
+        // A host calls this again before every bounce, freeze or export: keep what was held.
+        MachineState kept;
+        if (keepHeld && !layers[0].samples.empty()) kept = snapshot();
+        const ContentEdit edit(edits);
         rate = newRate;
         auto capacity = static_cast<size_t>(std::ceil(16 * rate));
         for (auto& layer : layers)
@@ -71,13 +89,62 @@ public:
         wasRunning = true;
         runMix = 1;
         lastWet = {};
+        liveDrift = 0;
+        if (!kept.empty()) load(kept);
     }
+
+    // Message thread only. Pair it with version() to detect a concurrent change.
+    MachineState snapshot() const
+    {
+        MachineState s;
+        s.rate = rate;
+        const auto copy = [](const Layer& layer)
+        {
+            std::vector<Stereo> out(static_cast<size_t>(std::max(0, layer.length)));
+            for (size_t i = 0; i < out.size(); ++i)
+                out[i] = layer.samples[(static_cast<size_t>(layer.offset) + i) % layer.samples.size()];
+            return out;
+        };
+        s.frozen = frozen && layers[0].length >= fftSize;
+        if (s.frozen) s.source = copy(layers[0]);
+        s.count = std::clamp(count, 0, 3);
+        for (int k = 0; k < s.count; ++k)
+        {
+            const auto buffer = static_cast<size_t>(active[static_cast<size_t>(k)]);
+            s.prints[static_cast<size_t>(k)] = copy(layers[buffer]);
+            s.bends[static_cast<size_t>(k)] = printBends[buffer];
+        }
+        s.freezeRow = frozenLayer();
+        if (s.freezeRow == 0 && !s.frozen) s.freezeRow = -1;
+        s.loopLength = std::clamp(loopLength, 0, static_cast<int>(loop.size()));
+        s.loop.assign(loop.begin(), loop.begin() + s.loopLength);
+        return s;
+    }
+
+    // Audio thread (or before playback). Allocates nothing; resamples if the rate changed.
+    void restore(const MachineState& s)
+    {
+        const ContentEdit edit(edits);
+        load(s);
+    }
+
+    const std::atomic<uint32_t>& version() const noexcept { return edits; }
+    bool liveSource() const noexcept { return !frozen && layers[0].length >= fftSize; }
 
     void seek() noexcept
     {
         lastMode = -1;
         seamRemaining = 0;
         routedTail = false;
+    }
+
+    // a print played straight, for using it as a sound of its own
+    Stereo printSample(int row, int64_t position) const noexcept
+    {
+        if (row <= 0 || row > count) return {};
+        const auto& layer = layers[static_cast<size_t>(active[static_cast<size_t>(row - 1)])];
+        if (layer.length == 0) return {};
+        return layer.read(static_cast<double>(position % layer.length));
     }
 
     void placeReader(float phase, float x, int solo = 0) noexcept
@@ -138,6 +205,8 @@ public:
 
     void trigger(unsigned command, const Controls& c, double bpm)
     {
+        if (command == 0) return;
+        const ContentEdit edit(edits);
         if (command & demo)
         {
             printing = false;
@@ -172,9 +241,10 @@ public:
             source.offset = (write + static_cast<int>(source.samples.size()) - source.length)
                             % static_cast<int>(source.samples.size());
             frozen = true;
+            liveDrift = 0;
             resetReader(c.pad.x);
         }
-        if ((command & freeze) && frozen)
+        if ((command & freeze) && (frozen || liveSource()))
         {
             const auto selection = std::clamp(c.spectralSource, 0, count);
             const auto layer = selection == 0 ? 0 : active[static_cast<size_t>(selection - 1)];
@@ -197,7 +267,7 @@ public:
                 motionHold = macroHold = linkHold = rateHold = 0;
             }
         }
-        if ((command & print) && frozen)
+        if ((command & print) && (frozen || liveSource()))
         {
             if (printing)
             {
@@ -219,12 +289,18 @@ public:
 
     Stereo process(Stereo input, const Controls& c, double beat, double bpm = 120.0, bool running = true)
     {
+        bool live = false;
         if (!frozen)
         {
-            auto& buffer = layers[0].samples;
-            buffer[static_cast<size_t>(write)] = input;
-            write = (write + 1) % static_cast<int>(buffer.size());
-            filled = std::min(filled + 1, static_cast<int>(buffer.size()));
+            // Without a capture the source disc is the last bar of live input, rolling with it.
+            auto& source = layers[0];
+            const auto size = static_cast<int>(source.samples.size());
+            source.samples[static_cast<size_t>(write)] = input;
+            write = (write + 1) % size;
+            filled = std::min(filled + 1, size);
+            live = filled >= fftSize;
+            source.length = live ? std::min(filled, std::max(fftSize, static_cast<int>(std::round(rate * 240 / bpm)))) : 0;
+            source.offset = (write - source.length + size) % size;
         }
 
         const bool moved = std::abs(previousInput.x - c.pad.x) + std::abs(previousInput.y - c.pad.y) > 0.00005f;
@@ -265,7 +341,15 @@ public:
             shownPad = position;
         }
         clock = (clock + 1) % std::max(1, static_cast<int>(std::round(rate / 100.0)));
-        if (!frozen) { lastWet = input; return input; }
+        if (!frozen && !live)
+        {
+            // Too little input for a source yet: stay dry, and fade in once there is one.
+            lastWet = input;
+            wasRunning = false;
+            runMix = 0;
+            return input;
+        }
+        if (live) liveDrift += 1;
 
         const auto ramp = static_cast<float>(1.0 / std::max(1.0, rate * 0.008));
         if (!running)
@@ -305,7 +389,8 @@ public:
         shownSmear = position.smear;
         const auto halfWindow = std::min(512, source.length / 4);
         const auto cycle = source.length - halfWindow;
-        scan += speed;
+        // A live window moves one sample per sample; read against it so speed 1 is real time.
+        scan += speed - (live ? 1.0f : 0.0f);
         if (std::abs(scan) >= cycle) scan = std::fmod(scan, cycle);
         auto head = cycle * (smoothedX + bend) + scan;
         head -= std::floor(head / cycle) * cycle;
@@ -354,7 +439,11 @@ public:
             const auto offset = phase - std::round(phase);
             if (std::abs(offset) > std::abs(depth)) depth = offset;
             layers[spare].samples[static_cast<size_t>(recorded++)] = printed;
-            if (recorded == printLength) finishPrint();
+            if (recorded == printLength)
+            {
+                const ContentEdit edit(edits);
+                finishPrint();
+            }
         }
         const auto monitor = solo > 0 ? reader : result;
         lastWet = {std::tanh(monitor.l), std::tanh(monitor.r)};
@@ -411,6 +500,55 @@ private:
         printing = false;
         if (freezeBuffer == spare) freezeBuffer = -1;
         lastMode = -1;
+    }
+
+    void load(const MachineState& s)
+    {
+        printing = false;
+        const auto ratio = s.rate > 0 ? rate / s.rate : 1.0;
+        const auto fill = [&](Layer& layer, const std::vector<Stereo>& from)
+        {
+            layer.length = resampleInto(from, ratio, layer.samples);
+            layer.offset = 0;
+        };
+        active = {1, 2, 3};
+        spare = 4;
+        count = std::clamp(s.count, 0, 3);
+        for (int k = 0; k < count; ++k)
+        {
+            const auto buffer = static_cast<size_t>(active[static_cast<size_t>(k)]);
+            fill(layers[buffer], s.prints[static_cast<size_t>(k)]);
+            printBends[buffer] = s.bends[static_cast<size_t>(k)];
+        }
+        if (s.frozen && s.source.size() >= static_cast<size_t>(fftSize))
+        {
+            fill(layers[0], s.source);
+            frozen = layers[0].length >= fftSize;
+        }
+        else frozen = false;
+        if (!frozen)
+        {
+            layers[0].length = layers[0].offset = 0;
+            write = filled = 0;
+        }
+        loopLength = std::min(static_cast<int>(s.loop.size()), static_cast<int>(loop.size()));
+        std::copy(s.loop.begin(), s.loop.begin() + loopLength, loop.begin());
+        loopPosition = 0;
+        spectral.reset();
+        diffusion.reset();
+        freezeBuffer = -1;
+        if (s.freezeRow >= 0 && s.freezeRow <= count)
+        {
+            const auto buffer = s.freezeRow == 0 ? 0 : active[static_cast<size_t>(s.freezeRow - 1)];
+            const auto& layer = layers[static_cast<size_t>(buffer)];
+            if (layer.length >= fftSize)
+            {
+                spectral.capture(layer, smoothedX);
+                freezeBuffer = buffer;
+                ++freezeEvent;
+            }
+        }
+        resetReader(smoothedX);
     }
 
     void resetReader(float x)
@@ -505,6 +643,7 @@ private:
             seamTotal = seamRemaining = static_cast<int>(std::round(limitedOverlap * rate));
             shownOverlap = static_cast<float>(limitedOverlap / secondsPerStep);
             lastSolo = solo;
+            liveDrift = 0;
             lastStep = step;
             lastMode = c.follow;
         }
@@ -517,7 +656,7 @@ private:
         const auto offset = (smoothedX - 0.5f) * 4.0f;
         const auto unwarped = (shownSlice + sliceHead + offset) / 16.0;
         const auto warped = unwarped + bend * 5.0 / 16.0;
-        const auto readPosition = warped * layer.length;
+        const auto readPosition = warped * layer.length - (lastLayer == 0 ? liveDrift : 0.0);
         shownBase = phaseOf(unwarped);
         shownRead = phaseOf(warped);
         // A stopped reader rests instead of holding a constant sample at the output.
@@ -546,6 +685,8 @@ private:
     }
 
     std::array<Layer, 5> layers;
+    std::atomic<uint32_t> edits {0};
+    double liveDrift = 0;
     std::array<std::array<float, 16>, 5> printBends {};
     int lastSolo = 0;
     std::vector<Stereo> demoAudio;

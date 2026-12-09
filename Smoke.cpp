@@ -1,4 +1,7 @@
 #include "Machine.h"
+#include "Gesture.h"
+#include "Reel.h"
+#include "Stretch.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <iostream>
 
@@ -34,7 +37,26 @@ int main()
         return result;
     };
 
-    bool ok = require(advance(2000, {0.25f, -0.5f}) == 625.0, "live stereo passthrough");
+    bool ok = require(advance(1000, {0.25f, -0.5f}) == 312.5, "dry until there is enough input for a source");
+    {
+        // Without CAPTURE the last bar of live input is the source, and the reader plays it.
+        double wetEnergy = 0, difference = 0;
+        for (int i = 0; i < 96000; ++i)
+        {
+            const auto v = 0.3f * std::sin(tau * static_cast<float>(i) * 330.0f / static_cast<float>(rate));
+            const auto out = machine.process({v, v}, controls, beat);
+            beat += bpm / (60 * rate);
+            if (i < 48000) continue;
+            wetEnergy += out.l * out.l;
+            difference += (out.l - v) * (out.l - v);
+        }
+        ok &= require(machine.liveSource() && !machine.frozen, "live input is the source without capture");
+        ok &= require(wetEnergy > 100 && difference > 100, "the reader warps live input before capture");
+        machine.trigger(freeze, controls, bpm);
+        ok &= require(machine.hasSpectrum(), "freeze works on the live source");
+        machine.trigger(live, controls, bpm);
+    }
+    advance(2000, {0.25f, -0.5f});
     machine.trigger(capture, controls, bpm);
     ok &= require(machine.frozen, "capture from input");
     machine.trigger(live, controls, bpm);
@@ -48,6 +70,60 @@ int main()
     advance(18000, {});
     machine.trigger(keep, controls, bpm);
     ok &= require(machine.loopLength == 200, "retrospective one-bar motion loop");
+    {
+        warp::Gesture hand;
+        for (int t = 0; t < 300; ++t) hand.process({t / 300.0f, 1.0f - t / 300.0f}, 480, 48000, true);
+        hand.toggle(1, 120);
+        ok &= require(hand.kept(), "keep loops the morph hand movement");
+        for (int t = 0; t < 30; ++t) hand.process({299 / 300.0f, 1.0f - 299 / 300.0f}, 480, 48000, true);
+        const auto a2 = hand.process({299 / 300.0f, 1.0f - 299 / 300.0f}, 480, 48000, true);
+        for (int t = 0; t < 50; ++t) hand.process({299 / 300.0f, 1.0f - 299 / 300.0f}, 480, 48000, true);
+        const auto b2 = hand.process({299 / 300.0f, 1.0f - 299 / 300.0f}, 480, 48000, true);
+        ok &= require(std::abs(a2.x - b2.x) > 0.1f, "kept morph gesture replays while the hand rests");
+        const auto taken = hand.process({0.1f, 0.9f}, 480, 48000, true);
+        ok &= require(std::abs(taken.x - 0.1f) < 1.0e-6f, "touching morph takes over the kept gesture");
+        hand.toggle(1, 120);
+        ok &= require(!hand.kept(), "second keep releases the gesture");
+    }
+    {
+        warp::Reel reel;
+        reel.prepare(48000);
+        warp::ReelControls rc;
+        reel.setRecording(true);
+        for (int i = 0; i < 48000 * 2; ++i)
+        {
+            const auto burst = (i % 24000) < 6000 ? 0.5f * std::sin(i * 0.05f) : 0.0f;
+            reel.process({burst, burst}, rc, true);
+        }
+        reel.setRecording(false);
+        ok &= require(reel.recorded() == 96000, "reel records two seconds");
+        ok &= require(reel.splicesUsed() >= 3, "reel cuts itself at transients");
+        double energy = 0;
+        for (int i = 0; i < 48000; ++i) { const auto o = reel.process({}, rc, true); energy += o.l * o.l; }
+        ok &= require(energy > 1, "reel plays genes back");
+        rc.organize = 0.99f;
+        ok &= require(reel.splice(rc.organize) == reel.splicesUsed() - 1, "organize picks the last splice");
+        const auto splicesBefore = reel.splicesUsed();
+        reel.prepare(48000);
+        ok &= require(reel.recorded() == 96000 && reel.splicesUsed() == splicesBefore, "prepare keeps the reel tape");
+    }
+    {
+        warp::Stretch stretch;
+        stretch.prepare(48000);
+        warp::StretchControls sc;
+        double energy = 0;
+        for (int i = 0; i < 48000 * 3; ++i)
+        {
+            const auto v = 0.3f * std::sin(i * 0.03f);
+            const auto o = stretch.process({v, v}, sc);
+            if (i > 48000 * 2) energy += o.l * o.l;
+        }
+        ok &= require(energy > 10, "stretch turns input into a surface");
+        sc.hold = true;
+        energy = 0;
+        for (int i = 0; i < 48000 * 2; ++i) { const auto o = stretch.process({}, sc); if (i > 48000) energy += o.l * o.l; }
+        ok &= require(energy > 10, "stretch hold keeps sounding without input");
+    }
     advance(12000, {});
     ok &= require(machine.shownPad.x < 0.8f, "recorded motion controls the reader");
     machine.trigger(keep, controls, bpm);
@@ -61,6 +137,22 @@ int main()
     machine.trigger(print, controls, bpm);
     advance(96000, {});
     ok &= require(machine.count == 2, "commit second layer");
+    {
+        // A host prepares again before every bounce: captured source and prints must survive.
+        const auto before = machine.snapshot();
+        machine.prepare(rate);
+        const auto after = machine.snapshot();
+        ok &= require(machine.frozen && machine.count == 2 && after.source.size() == before.source.size()
+                          && after.prints[1].size() == before.prints[1].size()
+                          && std::equal(before.prints[0].begin(), before.prints[0].end(), after.prints[0].begin(),
+                                        [](Stereo a, Stereo b) { return a.l == b.l && a.r == b.r; }),
+                      "prepare keeps the captured source and prints");
+        machine.prepare(44100);
+        ok &= require(machine.frozen && machine.count == 2
+                          && std::abs(static_cast<double>(machine.snapshot().source.size()) - before.source.size() * 44100.0 / rate) < 2,
+                      "a new sample rate resamples what is held");
+        machine.prepare(rate);
+    }
 
     controls.blend = 0;
     controls.follow = 1;
@@ -121,7 +213,7 @@ int main()
     ok &= require(bright - dark > 0.55f && std::abs(bright - measureColour(3500, 0.08f)) < 0.001f,
                   "spectral routing distinguishes bands independently of level");
 
-    machine.prepare(rate);
+    machine.prepare(rate, false);
     Controls tailControls;
     tailControls.blend = 0;
     tailControls.smear = 0.85f;
@@ -168,7 +260,7 @@ int main()
         settings.blend = 0;
         settings.link = 0;
         settings.morphMode = morphMode;
-        machine.prepare(rate);
+        machine.prepare(rate, false);
         machine.trigger(demo, settings, bpm);
         std::vector<float> output(36000);
         for (size_t i = 0; i < output.size(); ++i)
@@ -207,7 +299,7 @@ int main()
                   "Smear mode sweeps from dry to a diffused overlap");
 
 
-    machine.prepare(rate);
+    machine.prepare(rate, false);
     Controls stoppedControls;
     stoppedControls.follow = 1;
     machine.trigger(demo | print, stoppedControls, bpm);
@@ -295,9 +387,37 @@ int main()
         plugin->processBlock(block, midi);
     }
     ok &= require(block.getMagnitude(0, 128) > 0.01f, "host play restores processing after a seek");
+    auto renderSilence = [&](juce::AudioProcessor& target, double startBeat)
+    {
+        float peak = 0;
+        for (int n = 0; n < 200; ++n)
+        {
+            testPlayHead.position.setPpqPosition(startBeat + n * 128 * bpm / (60 * rate));
+            block.clear();
+            target.processBlock(block, midi);
+            if (n > 20) peak = std::max(peak, block.getMagnitude(0, 128));
+        }
+        return peak;
+    };
+    // A bounce: the host prepares again and renders with no input. The capture must still sound.
+    plugin->prepareToPlay(rate, 512);
+    ok &= require(renderSilence(*plugin, 0.0) > 0.01f, "bounce after prepare still plays the capture");
+    ok &= require(renderSilence(*plugin, 0.0) > 0.01f, "the capture is still there after the bounce");
     juce::MemoryBlock state;
     plugin->getStateInformation(state);
-    ok &= require(state.getSize() > 0, "plugin reports parameter state");
+    ok &= require(state.getSize() > 4096 * sizeof(Stereo), "plugin state carries the held audio");
+    for (const double reloadRate : {rate, 44100.0})
+    {
+        // A host that renders in a fresh instance (or a reopened project) loads the state first.
+        std::unique_ptr<juce::AudioProcessor> reloaded(createPluginFilter());
+        reloaded->setPlayHead(&testPlayHead);
+        reloaded->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        juce::MemoryBlock unplayed;
+        reloaded->getStateInformation(unplayed);
+        ok &= require(unplayed == state, "a loaded state is saved unchanged before playback");
+        reloaded->prepareToPlay(reloadRate, 128);
+        ok &= require(renderSilence(*reloaded, 0.0) > 0.01f, "a reloaded instance plays the saved capture");
+    }
     if (auto* editor = plugin->createEditorIfNeeded())
     {
         std::unique_ptr<juce::AudioProcessorEditor> ownedEditor(editor);

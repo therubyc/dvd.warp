@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_dsp/juce_dsp.h>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -15,6 +16,34 @@ struct Stereo
     Stereo operator*(float v) const { return {l * v, r * v}; }
     Stereo operator+(Stereo v) const { return {l + v.l, r + v.r}; }
 };
+
+// Seqlock writer side: the counter is odd while the audio thread changes held audio.
+// The message thread copies held audio for the plugin state and retries if the counter moved.
+struct ContentEdit
+{
+    explicit ContentEdit(std::atomic<uint32_t>& counter) noexcept : count(counter) { count.fetch_add(1, std::memory_order_acq_rel); }
+    ~ContentEdit() { count.fetch_add(1, std::memory_order_release); }
+    ContentEdit(const ContentEdit&) = delete;
+    ContentEdit& operator=(const ContentEdit&) = delete;
+    std::atomic<uint32_t>& count;
+};
+
+// Linear resampling into a preallocated buffer, used when held audio meets a new sample rate.
+inline int resampleInto(const std::vector<Stereo>& from, double ratio, std::vector<Stereo>& to) noexcept
+{
+    if (from.empty() || to.empty()) return 0;
+    const auto last = from.size() - 1;
+    const auto n = std::min(to.size(), static_cast<size_t>(std::llround(static_cast<double>(from.size()) * ratio)));
+    for (size_t i = 0; i < n; ++i)
+    {
+        const auto position = static_cast<double>(i) / ratio;
+        const auto a = std::min(static_cast<size_t>(position), last);
+        const auto b = std::min(a + 1, last);
+        const auto f = static_cast<float>(position - static_cast<double>(a));
+        to[i] = from[a] * (1 - f) + from[b] * f;
+    }
+    return static_cast<int>(n);
+}
 
 struct Layer
 {

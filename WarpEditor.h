@@ -217,7 +217,7 @@ enum Id
     discArea, tag0, solo1 = tag0 + 4, tile0 = solo1 + 3, lane0 = tile0 + 7, laser = lane0 + 7, pad, keepB,
     mem0, stopB = mem0 + 3, readerObj, freezeObj, blendObj, smearObj, outObj,
     page0, recB = page0 + 4, spliceB, clearB, eraseB, holdB, reelIn0, stretchIn0 = reelIn0 + 6,
-    level0 = stretchIn0 + 6, open0 = level0 + 3, reelObj = open0 + 3
+    level0 = stretchIn0 + 6, open0 = level0 + 3, reelObj = open0 + 3, inObj
 };
 
 struct Region
@@ -920,40 +920,143 @@ private:
         reg(x, y, w, h, outObj, "OUT: everything lands here. each module's fader sets how much");
     }
 
+    // ---------- signal flow ----------
+    float level(Node n) const { return shown[static_cast<size_t>(n)]; }
+    // a wire is an orthogonal path. lit = its sound reaches OUT, dots run in the direction of the signal
+    void wire(std::initializer_list<Point<float>> pts, bool lit, float lvl, bool arrow = true)
+    {
+        using namespace warpUI;
+        const std::vector<Point<float>> v(pts);
+        const bool flowing = lit && lvl > 0.0005f;
+        const auto c = lit ? pal::ink : pal::grey;
+        float run = 0;
+        for (size_t k = 1; k < v.size(); ++k)
+        {
+            const auto a = v[k - 1], b = v[k];
+            cv.line(a.x, a.y, b.x, b.y, c, lit ? 0 : 2);
+            if (lit) cv.line(a.x + (a.y != b.y ? 1 : 0), a.y + (a.x != b.x ? 1 : 0), b.x + (a.y != b.y ? 1 : 0), b.y + (a.x != b.x ? 1 : 0), c);
+            const auto len = a.getDistanceFrom(b);
+            if (flowing)
+            {
+                // spacing shrinks as the level rises: dense dots = loud
+                const auto gap = jlimit(5.0f, 16.0f, 16.0f + 3.0f * Decibels::gainToDecibels(lvl, -60.0f) / 12.0f);
+                for (auto d = std::fmod(flow - run, gap); d < len; d += gap)
+                {
+                    if (d < 0) continue;
+                    const auto q = a + (b - a) * (d / len);
+                    cv.rect(static_cast<int>(q.x) - 1, static_cast<int>(q.y) - 1, 3, 3, pal::red);
+                }
+            }
+            run += len;
+        }
+        if (arrow && v.size() > 1)
+        {
+            const auto a = v[v.size() - 2], b = v.back();
+            const int dx = b.x > a.x ? 1 : b.x < a.x ? -1 : 0, dy = b.y > a.y ? 1 : b.y < a.y ? -1 : 0;
+            for (int k = 1; k <= 3; ++k)
+                for (int j = -k; j <= k; ++j)
+                    cv.p(b.x - dx * (k + 2) + dy * j, b.y - dy * (k + 2) + dx * j, lit ? pal::red : pal::grey);
+        }
+    }
+    // six LEDs: -48, -36, -24, -12, -6, -1 dB
+    void meter(int x, int y, float lvl)
+    {
+        using namespace warpUI;
+        static constexpr std::array<float, 6> steps {-48, -36, -24, -12, -6, -1};
+        const auto db = Decibels::gainToDecibels(lvl, -100.0f);
+        for (size_t k = 0; k < steps.size(); ++k)
+        {
+            const bool on = db > steps[k];
+            cv.rect(x + static_cast<int>(k) * 4, y, 3, 5, on ? (k >= 4 ? pal::red : pal::white) : pal::dg);
+        }
+    }
+    static String srcName(int s, bool forReel)
+    {
+        static const std::array<const char*, 5> n {"IN", "WARP", "P1", "P2", "P3"};
+        return s < 5 ? String(n[static_cast<size_t>(s)]) : String(forReel ? "STRETCH" : "REEL");
+    }
+    struct Flow { bool warp, reel, stretch; };
+    // which machines are heard: directly through their fader, or through a machine that is heard
+    Flow reach() const
+    {
+        const int ri = roundToInt(param("reelIn")), si = roundToInt(param("stretchIn"));
+        const bool lw = param("lvWarp") > 0.001f, lr = param("lvReel") > 0.001f, ls = param("lvStretch") > 0.001f;
+        const bool reel = lr || (si == 5 && ls), stretch = ls || (ri == 5 && lr);
+        return {lw || (ri == 1 && reel) || (si == 1 && stretch), reel, stretch};
+    }
+    String pathText() const
+    {
+        const int ri = roundToInt(param("reelIn")), si = roundToInt(param("stretchIn"));
+        const auto f = reach();
+        const auto arrow = String::fromUTF8(" \xe2\x96\xb8 ");
+        const auto pct = [](const char* id, float v) { ignoreUnused(id); return String(roundToInt(v * 100)) + "%"; };
+        StringArray parts;
+        const auto flags = p.flags.load();
+        const int prints = (flags & 1) != 0 || p.liveSource.load() ? flags >> 3 : 0;
+        const auto add = [&](const String& from, const String& name, const char* lv, bool heard)
+        {
+            const auto l = param(lv);
+            if (!heard) return;
+            const bool empty = from.startsWith("P") && from.getTrailingIntValue() > prints;
+            parts.add(from + (empty ? " (empty)" : "") + arrow + name + (l > 0.001f ? arrow + "OUT " + pct(lv, l) : String(" (feeds only)")));
+        };
+        add("IN", "WARP", "lvWarp", f.warp);
+        add(srcName(ri, true), p.reel.recorded() == 0 && !p.reel.isRecording() ? "REEL (empty)" : "REEL", "lvReel", f.reel);
+        add(srcName(si, false), "STRETCH", "lvStretch", f.stretch);
+        return parts.isEmpty() ? String("nothing reaches OUT: raise a fader") : parts.joinIntoString("  \xc2\xb7  ");
+    }
+
     void drawOverview()
     {
         using namespace warpUI;
         const auto flags = p.flags.load();
         const bool captured = (flags & 1) != 0 || p.liveSource.load();
+        const bool held = (flags & 1) != 0;
         const int prints = captured ? flags >> 3 : 0;
-        windowBox(6, 26, 624, 272, "OVERVIEW", "connect sounds and machines · or just warp");
+        const int ri = roundToInt(param("reelIn")), si = roundToInt(param("stretchIn"));
+        const auto f = reach();
+        const auto lw = param("lvWarp"), lr = param("lvReel"), ls = param("lvStretch");
+        windowBox(6, 26, 624, 272, "OVERVIEW", "");
+        cv.text("SIGNAL  " + pathText(), 80, 34.6f, 10, pal::white);
         measuring(10, 40, 616, 254);
-        cv.text("SOUNDS = discs", 18, 50, 8, pal::dg);
-        cv.text("MACHINES = modules", 132, 50, 8, pal::dg);
+        const auto head = [&](const char* t, int x) { cv.text(t, x, 50, 8, pal::dg); };
+        head("1 SOUNDS", 18);
+        head("2 MACHINES", 132);
+        head("3 SUM", 506);
+        head("4 OUT", 556);
+        // geometry
+        const int wx = 132, wy = 58, ww = 172, wh = 112;
+        const int rx = 350, ry = 58, rw = 146, rh = 104;
+        const int sx = 350, sy = 176, sw = 146, sh = 104;
+        const std::array<int, 3> pcy {192, 226, 260};
+        static const std::array<uint32_t, 3> types {pal::green, pal::cyan, pal::mag};
         // sounds
         disc(56, 76, 38, 10, spin, 0, true, pal::ink, captured ? 0 : 2, 0.0f, 0);
         cv.rect(20, 92, 72, 9, pal::ink);
         cv.text("IN · HOST", 56, 98.6f, 8, pal::white, false, 1);
-        static const std::array<uint32_t, 3> types {pal::green, pal::cyan, pal::mag};
+        meter(44, 104, level(Node::in));
+        reg(18, 62, 80, 48, inObj, "IN: the host input. it always feeds WARP, and REEL or STRETCH when you pick IN there");
         for (int k = 1; k <= 3; ++k)
         {
-            const int cy = 118 + k * 42;
+            const int cy = pcy[static_cast<size_t>(k - 1)];
             const bool there = k <= prints;
             disc(56, cy, 30, 7, spin * 0.5f, static_cast<float>(k), false, types[static_cast<size_t>(k - 1)], there ? 1 : 2, 0.0f, 0);
             cv.rect(26, cy + 11, 60, 9, there ? pal::white : pal::well);
             cv.frame(26, cy + 11, 60, 9, pal::ink);
-            cv.text("P" + String(k) + " · SOLO", 56, cy + 17.6f, 8, there ? pal::ink : pal::grey, false, 1);
+            cv.text("P" + String(k) + (there ? " · PRINTED" : " · EMPTY"), 56, cy + 17.6f, 8, there ? pal::ink : pal::grey, false, 1);
         }
-        cv.text("prints from warp", 56, 300 - 10, 8, pal::dg, false, 1);
         // WARP module
-        const int wx = 132, wy = 58, ww = 172, wh = 112;
-        module(wx, wy, ww, wh, "WARP", open0, level0, "lvWarp", "WARP: source, three generations, the reader");
+        module(wx, wy, ww, wh, "WARP", open0, level0, "lvWarp",
+               String("WARP hears IN") + (held ? " (source held)" : " (live)") + ". prints go to P1-P3");
+        meter(wx + ww - 74, wy + 4, level(Node::warp));
         cv.rect(wx + 6, wy + 15, ww - 22, wh - 21, pal::white);
         cv.frame(wx + 6, wy + 15, ww - 22, wh - 21, pal::ink);
         disc(wx + 40, wy + 34, 30, 7, spin, 0, true, pal::ink, captured ? 0 : 2, p.readPosition.load(), 0);
         for (int k = 1; k <= 3; ++k)
             disc(wx + 40, wy + 48 + k * 12, 26, 5, spin * 0.5f, static_cast<float>(k), p.shownLayer.load() == k,
                  types[static_cast<size_t>(k - 1)], k <= prints ? 1 : 2, p.readPosition.load(), 0);
+        cv.rect(wx + 8, wy + 17, 28, 8, held ? pal::red : pal::ink);
+        cv.text(held ? "HELD" : "LIVE", wx + 22.0f, wy + 23.2f, 7, pal::white, false, 1);
         for (size_t i = 0; i < 7; ++i)
         {
             const int yy = wy + 20 + static_cast<int>(i) * 12;
@@ -962,12 +1065,9 @@ private:
             for (int xx = 0; xx < 40; ++xx) cv.sh(wx + 102 + xx, yy + 1, xx / 40.0f < v ? 0.8f : 0.15f, pal::ink);
             cv.rect(wx + 102 + static_cast<int>(v * 39), yy, 2, 6, pal::red);
         }
-        jack(wx - 1, wy + 30, true);
-        jack(wx + ww, wy + 56, param("lvWarp") > 0.001f);
-        for (int k = 1; k <= 3; ++k) jack(wx + ww, wy + 66 + k * 10, k <= prints);
         // REEL module
-        const int rx = 350, ry = 58, rw = 146, rh = 104;
-        module(rx, ry, rw, rh, "REEL", open0 + 1, level0 + 1, "lvReel", "REEL: cut a sound into splices and replay them as genes");
+        module(rx, ry, rw, rh, "REEL", open0 + 1, level0 + 1, "lvReel", "REEL hears " + srcName(ri, true) + ". it cuts the sound into splices and replays them as genes");
+        meter(rx + rw - 74, ry + 4, level(Node::reel));
         cv.rect(rx + 6, ry + 15, rw - 22, rh - 33, pal::white);
         cv.frame(rx + 6, ry + 15, rw - 22, rh - 33, pal::ink);
         {
@@ -988,17 +1088,15 @@ private:
                 if (k == cur) cv.rect(X, iy + 30, bw, rh - 66, pal::red);
                 else { cv.frame(X, iy + 30, bw, rh - 66, pal::ink); hann(X + 1, iy + 30 + rh - 68, bw - 2, static_cast<int>((rh - 70) * (0.3f + 0.6f * reel.peak(reel.spliceStart(k) / static_cast<float>(len), reel.spliceEnd(k) / static_cast<float>(len)))), 0.4f, pal::ink); }
             }
-            if (reel.recorded() == 0) cv.text(reel.isRecording() ? "RECORDING" : "EMPTY REEL", ix + iw / 2.0f, iy + 44, 8, pal::grey, false, 1);
+            if (reel.recorded() == 0) cv.text(reel.isRecording() ? "RECORDING" : "EMPTY REEL: OPEN > REC", ix + iw / 2.0f, iy + 44, 8, pal::grey, false, 1);
             if (reel.isRecording()) cv.rect(ix + iw - 7, iy + 2, 4, 4, pal::red);
         }
         static const std::array<const char*, 6> reelSources {"IN", "WARP", "P1", "P2", "P3", "STR"};
         static const std::array<const char*, 6> stretchSources {"IN", "WARP", "P1", "P2", "P3", "REEL"};
         inputChips(rx + 6, ry + rh - 16, rw - 22, reelIn0, "reelIn", reelSources, prints, "REEL");
-        jack(rx - 1, ry + 30, true);
-        jack(rx + rw, ry + 30, param("lvReel") > 0.001f);
         // STRETCH module
-        const int sx = 350, sy = 176, sw = 146, sh = 104;
-        module(sx, sy, sw, sh, "STRETCH", open0 + 2, level0 + 2, "lvStretch", "STRETCH: a sound slowed into a still, liquid surface");
+        module(sx, sy, sw, sh, "STRETCH", open0 + 2, level0 + 2, "lvStretch", "STRETCH hears " + srcName(si, false) + ". it slows the sound into a still, liquid surface");
+        meter(sx + sw - 74, sy + 4, level(Node::stretch));
         {
             const int ix = sx + 6, iy = sy + 15, iw = sw - 22, ih = sh - 33;
             cv.rect(ix, iy, iw, ih, pal::white);
@@ -1007,30 +1105,59 @@ private:
             if (p.shownStretch.hold) { cv.rect(ix + iw - 22, iy + 2, 20, 8, pal::red); cv.text("HOLD", ix + iw - 12.0f, iy + 8.2f, 7, pal::white, false, 1); }
         }
         inputChips(sx + 6, sy + sh - 16, sw - 22, stretchIn0, "stretchIn", stretchSources, prints, "STRETCH");
-        jack(sx - 1, sy + 30, true);
-        jack(sx + sw, sy + 30, param("lvStretch") > 0.001f);
         // OUT
         speaker(536, 66, 80, 190);
-        jack(536, 110, true);
-        // cables: solid = feeding OUT or a machine, dotted grey = silent
-        cable(94, 76, wx - 1, wy + 30, pal::ink);
-        const auto source = [&](int s, bool forReel) -> Point<float>
+        meter(564, 262, level(Node::out));
+
+        // ---- wires: grey dashed = nobody hears it, black = heard, red dots = sound moving ----
+        using P = Point<float>;
+        const auto fp = [](int x, int y) { return P(static_cast<float>(x), static_cast<float>(y)); };
+        // print path: WARP writes P1-P3
         {
-            if (s == 0) return {94, 76};
-            if (s == 1) return {static_cast<float>(wx + ww), static_cast<float>(wy + 56)};
-            if (s <= 4) return {static_cast<float>(wx + ww), static_cast<float>(wy + 66 + (s - 1) * 10)};
-            return forReel ? Point<float>(static_cast<float>(sx + sw), static_cast<float>(sy + 30))
-                           : Point<float>(static_cast<float>(rx + rw), static_cast<float>(ry + 30));
+            const bool printing = (flags & 4) != 0;
+            const auto c = printing ? pal::red : pal::dg;
+            cv.line(wx + 40, wy + wh + 1, wx + 40, 178, c, 2);
+            cv.line(16, 178, wx + 40, 178, c, 2);
+            cv.line(16, 178, 16, pcy[2], c, 2);
+            for (const auto cy : pcy) { cv.line(16, cy, 24, cy, c, 2); cv.p(23, cy - 1, c); cv.p(23, cy + 1, c); }
+            cv.text(printing ? "PRINTING" : "PRINT", wx + 44.0f, 183, 7, c);
+        }
+        // IN -> WARP: always
+        wire({fp(94, 76), fp(114, 76), fp(114, 88), fp(wx - 1, 88)}, f.warp, level(Node::in));
+        // machine inputs, each on its own riser
+        const auto feed = [&](int src, bool forReel, int riser, int inY, bool lit, float lvl)
+        {
+            lit = lit && !(src >= 2 && src <= 4 && src - 1 > prints);
+            if (src == 0) wire({fp(94, 76), fp(104, 76), fp(104, 182), fp(riser, 182), fp(riser, inY), fp(349, inY)}, lit, lvl);
+            else if (src == 1) wire({fp(wx + ww, 114), fp(riser, 114), fp(riser, inY), fp(349, inY)}, lit, lvl);
+            else if (src <= 4)
+            {
+                const int cy = pcy[static_cast<size_t>(src - 2)];
+                wire({fp(88, cy), fp(riser, cy), fp(riser, inY), fp(349, inY)}, lit, lvl);
+            }
+            else if (forReel) wire({fp(496, 206), fp(509, 206), fp(509, 172), fp(riser, 172), fp(riser, inY), fp(349, inY)}, lit, lvl);
+            else wire({fp(496, 88), fp(506, 88), fp(506, 172), fp(riser, 172), fp(riser, inY), fp(349, inY)}, lit, lvl);
         };
-        const auto rs = source(roundToInt(param("reelIn")), true);
-        const auto ss = source(roundToInt(param("stretchIn")), false);
-        const auto lw = param("lvWarp"), lr = param("lvReel"), ls = param("lvStretch");
-        cable(rs.x, rs.y, rx - 1, ry + 30, lr > 0.001f ? pal::ink : pal::grey, lr > 0.001f ? 0 : 2);
-        cable(ss.x, ss.y, sx - 1, sy + 30, ls > 0.001f ? pal::ink : pal::grey, ls > 0.001f ? 0 : 2);
-        cable(wx + ww, wy + 56, 536, 110, lw > 0.001f ? pal::ink : pal::grey, lw > 0.001f ? 0 : 2, lw > 0.001f);
-        cable(rx + rw, ry + 30, 536, 120, lr > 0.001f ? pal::red : pal::grey, lr > 0.001f ? 0 : 2, lr > 0.001f);
-        cable(sx + sw, sy + 30, 536, 130, ls > 0.001f ? pal::red : pal::grey, ls > 0.001f ? 0 : 2, ls > 0.001f);
-        cv.text("fader = level into OUT", 616, 290, 8, pal::dg, false, 2);
+        feed(ri, true, 328, ry + 30, f.reel, level(Node::reelIn));
+        feed(si, false, 338, sy + 30, f.stretch, level(Node::stretchIn));
+        if (ri == 5 && si == 5) cv.text("LOOP", 420, 170, 8, pal::red, false, 1);
+        // machine outputs into the sum, the sum into OUT
+        wire({fp(wx + ww, 114), fp(316, 114), fp(316, 168), fp(516, 168)}, lw > 0.001f, level(Node::warp) * lw, false);
+        wire({fp(496, 88), fp(516, 88)}, lr > 0.001f, level(Node::reel) * lr, false);
+        wire({fp(496, 206), fp(516, 206)}, ls > 0.001f, level(Node::stretch) * ls, false);
+        cv.rect(515, 84, 4, 126, pal::ink);
+        cv.text("SUM", 517, 80, 7, pal::ink, false, 1);
+        wire({fp(519, 148), fp(535, 148)}, lw + lr + ls > 0.001f, level(Node::out));
+        // jacks on top of the wires
+        jack(94, 76, true);
+        for (size_t k = 0; k < 3; ++k) jack(88, pcy[k], static_cast<int>(k) < prints);
+        jack(wx - 1, 88, true);
+        jack(wx + ww, 114, f.warp);
+        jack(rx - 1, ry + 30, f.reel);
+        jack(rx + rw, ry + 30, f.reel);
+        jack(sx - 1, sy + 30, f.stretch);
+        jack(sx + sw, sy + 30, f.stretch);
+        cv.text("fader = level into SUM", 616, 290, 8, pal::dg, false, 2);
     }
 
     void liquid(int x, int y, int w, int h, float factor, float level)
@@ -1764,6 +1891,8 @@ private:
     void timerCallback() override
     {
         spin += 0.05f;
+        flow += 0.9f;
+        for (size_t n = 0; n < shown.size(); ++n) shown[n] = std::max(p.nodeLevel[n].load(std::memory_order_relaxed), shown[n] * 0.88f);
         trackScroll += p.readSpeed.load() * 3.0f;
         const auto tailNow = p.tailEvent.load();
         tailFlash = tailNow != lastTail ? 8 : std::max(0, tailFlash - 1);
@@ -1834,7 +1963,9 @@ private:
     unsigned lastTail = 0;
     Point<float> dragStart;
     float dragValue = 0, spin = 0, trackScroll = 0, outLevel = 0;
-    int page = 1;
+    int page = 0; // the overview is the start page
+    std::array<float, nodeCount> shown {};
+    float flow = 0;
     std::array<std::array<float, 24>, 9> ridges {};
     size_t ridgeHead = 0;
     std::array<Point<float>, 48> trail {};

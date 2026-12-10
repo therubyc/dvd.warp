@@ -1,4 +1,4 @@
-# dvd.warp · Prototype 0.6.1
+# dvd.warp · Prototype 0.6.2
 
 Stereo audio effect with VST3 and Standalone builds for Windows, macOS, and Linux. The DVD has a source and three printed generations. A moving reader and a frozen spectrum share the source. The spectrum's amplitude can warp the reader position. The Follow mode plays sixteenths across generations.
 

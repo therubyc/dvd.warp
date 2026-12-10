@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(dvd_warp VERSION 0.6.1 LANGUAGES C CXX)
+project(dvd_warp VERSION 0.6.2 LANGUAGES C CXX)
 
 set(JUCE_SOURCE_DIR "" CACHE PATH "Local JUCE checkout")
 if(JUCE_SOURCE_DIR)
@@ -38,4 +38,3 @@ if(WARP_BUILD_TEST)
     target_link_libraries(warp_test PRIVATE dvd_warp juce::juce_audio_utils juce::juce_dsp)
     add_test(NAME warp_smoke COMMAND warp_test)
 endif()
-

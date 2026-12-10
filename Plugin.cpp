@@ -75,6 +75,8 @@ AudioProcessorValueTreeState::ParameterLayout layout()
 enum class Mo : size_t { reelIn, stretchIn, lvWarp, lvReel, lvStretch, amWarp, amReel, amStretch,
                          rGene, rSlide, rSpeed, rMorph, rOrg, rSos, drGene, drSlide, drSpeed, drMorph, drOrg, drSos,
                          sFactor, sWindow, sSpread, sHold, dsFactor, dsWindow, dsSpread };
+enum class Node : size_t { in, warp, reel, stretch, reelIn, stretchIn, out };
+constexpr size_t nodeCount = 7;
 enum : unsigned { reelRec = 64, reelSplice = 128, reelClear = 256, reelErase = 512 };
 
 // Held audio (captured source, prints, kept motion, reel tape) travels in the plugin state after
@@ -334,6 +336,8 @@ public:
         auto* right = audio.getNumChannels() > 1 ? audio.getWritePointer(1) : left;
         const auto monitoring = monitorOpen.load(std::memory_order_relaxed);
         if (!monitoring) monitorSample = motionSamples = 0;
+        std::array<float, nodeCount> peak {};
+        const auto meter = [&](Node n, Stereo v) { auto& k = peak[static_cast<size_t>(n)]; k = std::max({k, std::abs(v.l), std::abs(v.r)}); };
         for (int i = 0; i < audio.getNumSamples(); ++i)
         {
             while (slider != end && (*slider).samplePosition <= i)
@@ -383,11 +387,20 @@ public:
                 if (source <= 4) return machine.printSample(source - 1, printClock);
                 return other;
             };
-            const auto reeled = reel.process(pick(reelIn, lastStretch), rc, running);
-            if (stretchOn) lastStretch = stretch.process(pick(stretchIn, reeled), sc);
+            const auto reelFeed = pick(reelIn, lastStretch);
+            const auto reeled = reel.process(reelFeed, rc, running);
+            const auto stretchFeed = pick(stretchIn, reeled);
+            if (stretchOn) lastStretch = stretch.process(stretchFeed, sc);
             else lastStretch = {};
             ++printClock;
             const auto output = warped * lvWarp + reeled * lvReel + lastStretch * lvStretch;
+            meter(Node::in, input);
+            meter(Node::warp, warped);
+            meter(Node::reel, reeled);
+            meter(Node::stretch, lastStretch);
+            meter(Node::reelIn, reelFeed);
+            if (stretchOn) meter(Node::stretchIn, stretchFeed);
+            meter(Node::out, output);
             if (left == right) left[i] = 0.5f * (output.l + output.r);
             else { left[i] = output.l; right[i] = output.r; }
             if (monitoring)
@@ -413,6 +426,7 @@ public:
                 motionSamples = 0;
             }
         }
+        for (size_t n = 0; n < peak.size(); ++n) nodeLevel[n].store(peak[n], std::memory_order_relaxed);
         midi.clear();
         clock = beat;
         shownLink.store(machine.shownPad.link);
@@ -521,6 +535,8 @@ public:
     StretchControls shownStretch;
     std::array<std::array<std::atomic<float>, 16>, 3> discBends {};
     std::atomic<bool> monitorOpen {false};
+    // peak of the last block at each point of the signal path, so the overview can show what flows where
+    std::array<std::atomic<float>, nodeCount> nodeLevel {};
     std::array<MonitorFrame, 64> monitorFrames {};
     std::array<MotionTrace, 8> motionFrames {};
     AbstractFifo monitorQueue {static_cast<int>(monitorFrames.size())};

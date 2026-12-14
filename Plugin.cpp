@@ -3,6 +3,7 @@
 #include "Gesture.h"
 #include "Reel.h"
 #include "Stretch.h"
+#include "Presets.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <initializer_list>
 
@@ -68,13 +69,16 @@ AudioProcessorValueTreeState::ParameterLayout layout()
         std::make_unique<AudioParameterBool>(ParameterID{"sHold", 3}, "Stretch Hold", false),
         std::make_unique<Float>(ParameterID{"dsFactor", 3}, "Morph Depth Stretch", -1.0f, 1.0f, 0.40f),
         std::make_unique<Float>(ParameterID{"dsWindow", 3}, "Morph Depth Window", -1.0f, 1.0f, 0.0f),
-        std::make_unique<Float>(ParameterID{"dsSpread", 3}, "Morph Depth Spread", -1.0f, 1.0f, 0.30f)
+        std::make_unique<Float>(ParameterID{"dsSpread", 3}, "Morph Depth Spread", -1.0f, 1.0f, 0.30f),
+        // 0.7: every machine has its own morph X. WARP keeps morphX (and Y for the generation).
+        std::make_unique<Float>(ParameterID{"mxReel", 4}, "Reel Morph X", 0.0f, 1.0f, 0.0f),
+        std::make_unique<Float>(ParameterID{"mxStretch", 4}, "Stretch Morph X", 0.0f, 1.0f, 0.0f)
     };
 }
 
 enum class Mo : size_t { reelIn, stretchIn, lvWarp, lvReel, lvStretch, amWarp, amReel, amStretch,
                          rGene, rSlide, rSpeed, rMorph, rOrg, rSos, drGene, drSlide, drSpeed, drMorph, drOrg, drSos,
-                         sFactor, sWindow, sSpread, sHold, dsFactor, dsWindow, dsSpread };
+                         sFactor, sWindow, sSpread, sHold, dsFactor, dsWindow, dsSpread, mxReel, mxStretch };
 enum class Node : size_t { in, warp, reel, stretch, reelIn, stretchIn, out };
 constexpr size_t nodeCount = 7;
 enum : unsigned { reelRec = 64, reelSplice = 128, reelClear = 256, reelErase = 512 };
@@ -291,10 +295,39 @@ public:
             gesturePathReady.store(true);
         }
         if (!gesture.kept()) gesturePathReady.store(false);
-        const auto mx = hand.x * m(Mo::amWarp);
-        const auto rx = hand.x * m(Mo::amReel), sx = hand.x * m(Mo::amStretch);
+        // morph is per machine: the hand (and KEEP) moves WARP, REEL and STRETCH have their own X
+        const auto mx = hand.x;
+        const auto rx = m(Mo::mxReel), sx = m(Mo::mxStretch);
         const auto bend = [&](Mo base, Mo depth, float x) { return jlimit(0.0f, 1.0f, m(base) + m(depth) * x); };
-        if (queued & reelRec) reel.setRecording(!reel.isRecording());
+        if (const auto rows = deleteRows.exchange(0))
+            for (int row = 3; row >= 1; --row)
+                if (rows & (1u << row)) machine.deletePrint(row);
+        if (dropReady.load(std::memory_order_acquire))
+        {
+            const SpinLock::ScopedTryLockType dropping(dropLock);
+            if (dropping.isLocked())
+            {
+                if (dropTarget == 4) reel.loadTape(dropFrames);
+                else
+                {
+                    machine.loadSample(dropTarget, dropFrames, values[0]->load());
+                    if (dropTarget == 0) soloLayer.store(0);
+                }
+                dropReady.store(false, std::memory_order_release);
+            }
+        }
+        // a preset fills an empty reel; a reel that already holds audio (recorded or dropped) stays
+        if (const auto beats = reelRecBeats.exchange(0); beats > 0 && reel.recorded() == 0 && !reel.isRecording())
+        {
+            reel.setRecording(true);
+            reelStopIn = static_cast<int64_t>(beats * 60.0 / bpm * rate);
+        }
+        if (reelStopIn > 0 && (reelStopIn -= audio.getNumSamples()) <= 0)
+        {
+            reelStopIn = 0;
+            reel.setRecording(false);
+        }
+        if (queued & reelRec) { reelStopIn = 0; reel.setRecording(!reel.isRecording()); }
         if (queued & reelSplice) reel.addSplice();
         if (queued & reelClear) reel.clearSplices();
         if (queued & reelErase) reel.erase();
@@ -535,6 +568,40 @@ public:
     StretchControls shownStretch;
     std::array<std::array<std::atomic<float>, 16>, 3> discBends {};
     std::atomic<bool> monitorOpen {false};
+    std::atomic<unsigned> deleteRows {0};
+    std::atomic<int> reelRecBeats {0};
+    // A dropped file, already at the processor's rate: 0 source, 1-3 prints, 4 reel.
+    void dropSample(int target, std::vector<Stereo>& frames)
+    {
+        const SpinLock::ScopedLockType dropping(dropLock);
+        dropFrames.swap(frames); // the old buffer is freed by the caller, on the message thread
+        dropTarget = target;
+        dropReady.store(true, std::memory_order_release);
+    }
+    double currentRate() const noexcept { return rate; }
+    // Message thread. Every parameter goes back to its default, then the preset sets its own.
+    void applyPreset(int index)
+    {
+        const auto& list = presets();
+        index = std::clamp(index, 0, static_cast<int>(list.size()) - 1);
+        for (auto* any : getParameters())
+            if (auto* prm = dynamic_cast<RangedAudioParameter*>(any))
+            {
+                prm->beginChangeGesture();
+                prm->setValueNotifyingHost(prm->getDefaultValue());
+                prm->endChangeGesture();
+            }
+        for (const auto& [id, v] : list[static_cast<size_t>(index)].values)
+            if (auto* prm = state.getParameter(id))
+            {
+                prm->beginChangeGesture();
+                prm->setValueNotifyingHost(prm->convertTo0to1(v));
+                prm->endChangeGesture();
+            }
+        if (const auto beats = list[static_cast<size_t>(index)].reelBeats; beats > 0) reelRecBeats.store(beats);
+        state.state.setProperty("preset", index, nullptr);
+    }
+    int currentPreset() const { return static_cast<int>(state.state.getProperty("preset", 0)); }
     // peak of the last block at each point of the signal path, so the overview can show what flows where
     std::array<std::atomic<float>, nodeCount> nodeLevel {};
     std::array<MonitorFrame, 64> monitorFrames {};
@@ -547,9 +614,9 @@ private:
                                                      "print", "memory", "align", "smear", "patch", "printTail",
                                                      "rateShift", "morph", "morphX", "morphY", "dPos", "dRate",
                                                      "dPitch", "dSplice", "dFreeze", "dBlend", "dSmear"};
-    static constexpr std::array<const char*, 27> moreIds {"reelIn", "stretchIn", "lvWarp", "lvReel", "lvStretch",
+    static constexpr std::array<const char*, 29> moreIds {"reelIn", "stretchIn", "lvWarp", "lvReel", "lvStretch",
         "amWarp", "amReel", "amStretch", "rGene", "rSlide", "rSpeed", "rMorph", "rOrg", "rSos", "drGene", "drSlide",
-        "drSpeed", "drMorph", "drOrg", "drSos", "sFactor", "sWindow", "sSpread", "sHold", "dsFactor", "dsWindow", "dsSpread"};
+        "drSpeed", "drMorph", "drOrg", "drSos", "sFactor", "sWindow", "sSpread", "sHold", "dsFactor", "dsWindow", "dsSpread", "mxReel", "mxStretch"};
     std::array<std::atomic<float>*, moreIds.size()> more {};
     static constexpr std::array<size_t, 5> midiParameters {0, 1, 2, 9, 12};
     std::array<std::atomic<float>*, ids.size()> values {};
@@ -557,6 +624,11 @@ private:
     std::array<bool, 5> controlMoved {};
     Machine machine;
     Gesture gesture;
+    SpinLock dropLock;
+    std::atomic<bool> dropReady {false};
+    std::vector<Stereo> dropFrames;
+    int dropTarget = 0;
+    int64_t reelStopIn = 0;
     Stereo lastStretch;
     int64_t printClock = 0;
     float m(Mo id) const noexcept { return more[static_cast<size_t>(id)]->load(); }
@@ -588,4 +660,9 @@ AudioProcessorEditor* Processor::createEditor() { return new Editor(*this); }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new Processor(); }
+// for the smoke test, which only sees the plugin through AudioProcessor
+void warpApplyPreset(juce::AudioProcessor& plugin, int index)
+{
+    if (auto* processor = dynamic_cast<Processor*>(&plugin)) processor->applyPreset(index);
+}
 

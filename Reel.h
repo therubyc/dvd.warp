@@ -64,6 +64,24 @@ public:
         clear();
     }
 
+    // A dropped file becomes the reel, cut at its transients like a recording would be.
+    void loadTape(const std::vector<Stereo>& frames) noexcept
+    {
+        const ContentEdit edit(edits);
+        clear();
+        length = static_cast<int>(std::min(frames.size(), tape.size()));
+        std::copy(frames.begin(), frames.begin() + length, tape.begin());
+        float env = 0, sl = 0;
+        double since = 0;
+        for (int i = 0; i < length; ++i)
+        {
+            const auto level = std::max(std::abs(tape[static_cast<size_t>(i)].l), std::abs(tape[static_cast<size_t>(i)].r));
+            env = std::max(level, env * 0.999f);
+            sl += (level - sl) * 0.0004f;
+            if (++since > rate * 0.15 && env > 0.05f && env > sl * 4) { insertSplice(i); since = 0; }
+        }
+    }
+
     void clear() noexcept
     {
         length = recordHead = 0;
@@ -236,7 +254,8 @@ private:
                 break;
             }
         countdown = std::max(32, static_cast<int>(duration / density));
-        gain = 1.0f / std::sqrt(std::max(1.0f, density * 0.75f));
+        // 0.7: +6 dB makeup, the windowed genes sat far below the input level
+        gain = 2.0f / std::sqrt(std::max(1.0f, density * 0.75f));
     }
 
     std::vector<Stereo> tape;

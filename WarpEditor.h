@@ -3,7 +3,7 @@
 // with nearest neighbour scaling. Text is drawn crisp at full resolution on top.
 namespace warpUI
 {
-constexpr int GW = 640, GH = 410;
+constexpr int GW = 640, GH = 424;
 
 namespace pal
 {
@@ -206,9 +206,9 @@ const std::array<MachineInfo, 3> stretchKnobs {{
     {"SPREAD", "SPRD", "sSpread", "dsSpread", 0, pal::cyan, "SPREAD: how different left and right are. right = wide and floating"},
 }};
 const std::array<MachineInfo, 3> overviewKnobs {{
-    {"WARP", "WARP", nullptr, "amWarp", 0, pal::red, "WARP: how much morph moves the warp machine"},
-    {"REEL", "REEL", nullptr, "amReel", 0, pal::green, "REEL: how much morph moves the reel"},
-    {"STRETCH", "STRC", nullptr, "amStretch", 0, pal::cyan, "STRETCH: how much morph moves the stretch"},
+    {"WARP", "WARP", nullptr, "morphX", 0, pal::red, "WARP morph: drag left or right. only moves the warp machine"},
+    {"REEL", "REEL", nullptr, "mxReel", 0, pal::green, "REEL morph: drag left or right. only moves the reel"},
+    {"STRETCH", "STRC", nullptr, "mxStretch", 0, pal::cyan, "STRETCH morph: drag left or right. only moves the stretch"},
 }};
 
 enum Id
@@ -217,7 +217,8 @@ enum Id
     discArea, tag0, solo1 = tag0 + 4, tile0 = solo1 + 3, lane0 = tile0 + 7, laser = lane0 + 7, pad, keepB,
     mem0, stopB = mem0 + 3, readerObj, freezeObj, blendObj, smearObj, outObj,
     page0, recB = page0 + 4, spliceB, clearB, eraseB, holdB, reelIn0, stretchIn0 = reelIn0 + 6,
-    level0 = stretchIn0 + 6, open0 = level0 + 3, reelObj = open0 + 3, inObj
+    level0 = stretchIn0 + 6, open0 = level0 + 3, reelObj = open0 + 3, inObj, pDisc0, del0 = pDisc0 + 3,
+    presetPrev = del0 + 3, presetNext, presetName, stretchObj
 };
 
 struct Region
@@ -227,7 +228,7 @@ struct Region
 };
 } // namespace warpUI
 
-class Editor final : public AudioProcessorEditor, private Timer
+class Editor final : public AudioProcessorEditor, public FileDragAndDropTarget, private Timer
 {
 public:
     explicit Editor(Processor& owner) : AudioProcessorEditor(owner), p(owner), gesture(owner)
@@ -271,6 +272,30 @@ public:
                        : hover != 0 ? MouseCursor::PointingHandCursor : MouseCursor::NormalCursor);
     }
     void mouseExit(const MouseEvent&) override { hover = 0; }
+
+    // ---------- dropped audio files ----------
+    bool isInterestedInFileDrag(const StringArray& files) override
+    {
+        for (const auto& f : files)
+            if (File(f).hasFileExtension("wav;wave;aif;aiff;flac;ogg;mp3;m4a;caf")) return true;
+        return false;
+    }
+    void fileDragMove(const StringArray&, int x, int y) override
+    {
+        const auto* r = hit({static_cast<float>(x), static_cast<float>(y)});
+        hover = r != nullptr ? r->id : 0;
+        dropTarget = targetFor(hover);
+    }
+    void fileDragExit(const StringArray&) override { hover = 0; dropTarget = -1; }
+    void filesDropped(const StringArray& files, int x, int y) override
+    {
+        fileDragMove(files, x, y);
+        const auto target = dropTarget;
+        hover = 0;
+        dropTarget = -1;
+        for (const auto& f : files)
+            if (isInterestedInFileDrag(StringArray(f))) { loadFile(File(f), target); break; }
+    }
 
     void mouseDown(const MouseEvent& e) override
     {
@@ -340,14 +365,19 @@ public:
         {
             gesture.begin(knob(static_cast<size_t>(id - lane0)).depth);
             dragId = id; dragStart = q; dragValue = gesture.get();
+            if (page == 0) mouseDrag(e);
         }
         else if (id == laser || id == pad)
         {
             dragId = id;
-            gesture.begin("morphX");
-            if (id == pad) yGesture.begin("morphY");
+            gesture.begin(morphParam(page));
+            if (id == pad && page <= 1) yGesture.begin("morphY");
             mouseDrag(e);
         }
+        else if (id >= del0 && id < del0 + 3) p.deleteRows.fetch_or(1u << (id - del0 + 1));
+        else if (id == presetPrev || id == presetNext)
+            loadPreset((presetIndex + (id == presetNext ? 1 : static_cast<int>(presets().size()) - 1)) % static_cast<int>(presets().size()));
+        else if (id == presetName) presetMenu();
         else if (id == discArea && captured)
         {
             dragId = id;
@@ -366,12 +396,15 @@ public:
         else if (dragId >= tile0 && dragId < tile0 + 7)
             gesture.set(dragValue + ((q.x - dragStart.x) - (q.y - dragStart.y)) / 2.0f / (84 * 1.2f));
         else if (dragId >= lane0 && dragId < lane0 + 7)
-            gesture.set(dragValue + (dragStart.y - q.y) / 80.0f);
+        {
+            if (page == 0) gesture.set((q.x - laneX) / (laneW - 1.0f));
+            else gesture.set(dragValue + (dragStart.y - q.y) / 80.0f);
+        }
         else if (dragId == laser) gesture.set((q.x - laneX) / (laneW - 1.0f));
         else if (dragId == pad)
         {
             gesture.set((q.x - padX) / (padW - 1.0f));
-            yGesture.set((padY + padH - 1 - q.y) / (padH - 1.0f));
+            if (page <= 1) yGesture.set((padY + padH - 1 - q.y) / (padH - 1.0f));
         }
         else if (dragId == discArea)
         {
@@ -446,10 +479,13 @@ private:
     }
     float baseOf(size_t i) const { return knob(i).base != nullptr ? norm(knob(i).base) : 0.0f; }
     float depthOf(size_t i) const { return param(knob(i).depth); }
+    // each machine has its own morph X; WARP's comes from the hand (and KEEP)
+    float morphOf(int pg) const { return pg == 2 ? param("mxReel") : pg == 3 ? param("mxStretch") : p.shownMorphX.load(); }
+    const char* morphParam(int pg) const { return pg == 2 ? "mxReel" : pg == 3 ? "mxStretch" : "morphX"; }
     float eff(size_t i) const
     {
-        static const std::array<const char*, 4> amounts {"amWarp", "amWarp", "amReel", "amStretch"};
-        return jlimit(0.0f, 1.0f, baseOf(i) + depthOf(i) * p.shownMorphX.load() * (page == 0 ? 1.0f : param(amounts[static_cast<size_t>(page)])));
+        if (page == 0) return morphOf(static_cast<int>(i) + 1);
+        return jlimit(0.0f, 1.0f, baseOf(i) + depthOf(i) * morphOf(page));
     }
     String fmt(size_t i) const
     {
@@ -793,7 +829,7 @@ private:
     float warpEff(size_t i) const
     {
         const auto& m = warpUI::machines[i];
-        return jlimit(0.0f, 1.0f, norm(m.base) + param(m.depth) * p.shownMorphX.load() * param("amWarp"));
+        return jlimit(0.0f, 1.0f, norm(m.base) + param(m.depth) * p.shownMorphX.load());
     }
     String pageFmt(size_t i) const
     {
@@ -1035,7 +1071,7 @@ private:
         cv.rect(20, 92, 72, 9, pal::ink);
         cv.text("IN · HOST", 56, 98.6f, 8, pal::white, false, 1);
         meter(44, 104, level(Node::in));
-        reg(18, 62, 80, 48, inObj, "IN: the host input. it always feeds WARP, and REEL or STRETCH when you pick IN there");
+        reg(18, 62, 80, 48, inObj, "IN: the host input. drop an audio file here to make it the held source");
         for (int k = 1; k <= 3; ++k)
         {
             const int cy = pcy[static_cast<size_t>(k - 1)];
@@ -1043,7 +1079,16 @@ private:
             disc(56, cy, 30, 7, spin * 0.5f, static_cast<float>(k), false, types[static_cast<size_t>(k - 1)], there ? 1 : 2, 0.0f, 0);
             cv.rect(26, cy + 11, 60, 9, there ? pal::white : pal::well);
             cv.frame(26, cy + 11, 60, 9, pal::ink);
-            cv.text("P" + String(k) + (there ? " · PRINTED" : " · EMPTY"), 56, cy + 17.6f, 8, there ? pal::ink : pal::grey, false, 1);
+            cv.text("P" + String(k) + (there ? " · PRINTED" : " · EMPTY"), 52, cy + 17.6f, 8, there ? pal::ink : pal::grey, false, 1);
+            reg(24, cy - 9, 64, 30, pDisc0 + k - 1, "P" + String(k) + ": a print from WARP. drop an audio file here to use it as P" + String(k));
+            if (there)
+            {
+                const int bx = 77, by = cy + 12;
+                cv.rect(bx, by, 8, 7, hovered(del0 + k - 1) ? pal::red : pal::ink);
+                cv.line(bx + 2, by + 1, bx + 5, by + 5, pal::white);
+                cv.line(bx + 5, by + 1, bx + 2, by + 5, pal::white);
+                reg(bx, by, 8, 7, del0 + k - 1, "delete P" + String(k) + ". the newer prints move up");
+            }
         }
         // WARP module
         module(wx, wy, ww, wh, "WARP", open0, level0, "lvWarp",
@@ -1093,6 +1138,7 @@ private:
         }
         static const std::array<const char*, 6> reelSources {"IN", "WARP", "P1", "P2", "P3", "STR"};
         static const std::array<const char*, 6> stretchSources {"IN", "WARP", "P1", "P2", "P3", "REEL"};
+        reg(rx + 6, ry + 15, rw - 22, rh - 33, reelObj, "REEL: drop an audio file here to load it as the reel. it is cut at its transients");
         inputChips(rx + 6, ry + rh - 16, rw - 22, reelIn0, "reelIn", reelSources, prints, "REEL");
         // STRETCH module
         module(sx, sy, sw, sh, "STRETCH", open0 + 2, level0 + 2, "lvStretch", "STRETCH hears " + srcName(si, false) + ". it slows the sound into a still, liquid surface");
@@ -1774,8 +1820,8 @@ private:
         using namespace warpUI;
         const auto flags = p.flags.load();
         const bool kept = (flags & 2) != 0;
-        windowBox(6, 302, 624, 92, "MORPH", page == 0 ? "one gesture for every machine" : page == 2 ? "X tidy > scattered · Y source > newest"
-                                             : page == 3 ? "X still > molten · Y source > newest" : "X clean > broken · Y source > newest");
+        windowBox(6, 302, 624, 92, "MORPH", page == 0 ? "each machine has its own morph · field = WARP" : page == 2 ? "REEL only · X tidy > scattered"
+                                             : page == 3 ? "STRETCH only · X still > molten" : "WARP only · X clean > broken · Y source > newest");
         const int memory = roundToInt(param("memory"));
         bandChip(412, 304, 54, kept ? "LOOP KEPT" : "KEEP LAST", kept, keepB, "keep: loop your last morph moves and deck moves. touch to take over, it carries on after");
         static const std::array<const char*, 3> ml {"1", "2", "4"};
@@ -1784,7 +1830,8 @@ private:
         cv.text(kept ? (p.playing.load() ? "LOOP PLAYING" : "LOOP HELD") : "BUFFER LIVE", 624, 310.4f, 9, pal::white, false, 2);
         cv.rect(10, 316, 614, 74, pal::white);
         cv.frame(10, 316, 614, 74, pal::ink);
-        const auto mx = p.shownMorphX.load(), my = p.shownMorphY.load();
+        const auto mx = morphOf(page == 0 ? 1 : page), my = p.shownMorphY.load();
+        const bool hasY = page <= 1;
         const auto gst = p.gestureState.load();
         const bool handKept = (gst & 1) != 0;
         const int top = 319, lh = 9;
@@ -1796,16 +1843,27 @@ private:
             const bool hv = hovered(id) || hovered(tile0 + static_cast<int>(i)) || dragId == id;
             cv.text(knob(i).lane, 14, y + 6.5f, 8, hv ? pal::red : pal::ink);
             cv.rect(44, y + 3, 3, 3, knob(i).colour);
-            const auto b = baseOf(i), dv = depthOf(i);
+            const auto b = page == 0 ? 0.0f : baseOf(i), dv = page == 0 ? 1.0f : depthOf(i);
             for (int x = 0; x < laneW; ++x)
             {
                 const auto v = jlimit(0.0f, 1.0f, b + dv * x / (laneW - 1.0f));
-                for (int j = 0; j < lh - 2; ++j) cv.sh(laneX + x, y + j, v * 0.85f, hv ? pal::red : pal::ink);
+                for (int j = 0; j < lh - 2; ++j) cv.sh(laneX + x, y + j, v * (page == 0 ? 0.45f : 0.85f), hv ? pal::red : pal::ink);
             }
-            reg(10, y, laneX + laneW - 10, lh, id, String("lane ") + knob(i).name
-                + ": dither = its value along morph X. drag up or down to set how far morph moves it");
+            if (page == 0)
+            {
+                // the machine's own morph position
+                const int MX = laneX + static_cast<int>(eff(i) * (laneW - 1));
+                cv.rect(MX - 1, y - 1, 3, lh, pal::red);
+                cv.frame(MX - 3, y, 7, lh - 2, pal::ink);
+                cv.text(String(roundToInt(eff(i) * 100)), laneX + laneW + 2.0f, y + 6.5f, 8, pal::red);
+                reg(10, y, laneX + laneW - 10, lh, id, String(knob(i).help));
+            }
+            else
+                reg(10, y, laneX + laneW - 10, lh, id, String("lane ") + knob(i).name
+                    + ": dither = its value along morph X. drag up or down to set how far morph moves it");
         }
         const int LX = laneX + static_cast<int>(mx * (laneW - 1));
+        if (page != 0) {
         cv.line(LX, 317, LX, 388, pal::red);
         cv.line(LX + 1, 317, LX + 1, 388, pal::red);
         for (int i = 0; i < static_cast<int>(lanes); ++i)
@@ -1814,9 +1872,10 @@ private:
             cv.rect(LX - 2, y, 6, 4, pal::red);
             cv.frame(LX - 2, y, 6, 4, pal::ink);
         }
-        reg(laneX - 4, 316, laneW + 8, 74, laser, "morph X: drag the laser. every machine moves along its own range at once");
+        reg(laneX - 4, 316, laneW + 8, 74, laser, String("morph X: drag the laser. only ") + (page == 2 ? "REEL" : page == 3 ? "STRETCH" : "WARP") + " moves");
         // re-register lanes on top of the laser area only at the label column, so lanes stay draggable
         for (int i = 0; i < static_cast<int>(lanes); ++i) reg(10, top + i * lh, laneX - 12, lh, lane0 + i, "lane: drag up or down to set the morph depth");
+        }
 
         // XY morph field
         const int fx = padX, fy = padY, fw = padW, fh = padH;
@@ -1837,12 +1896,12 @@ private:
         for (int b = 0; b < 4; ++b)
             cv.text(gens[static_cast<size_t>(b)], fx + fw + 4.0f, fy + fh - b * fh / 4.0f - 4.5f, 8,
                     b == solo ? pal::red : b <= prints ? pal::dg : pal::lg);
-        for (size_t k = 1; k < trail.size(); ++k)
+        for (size_t k = 1; hasY && k < trail.size(); ++k)
         {
             const auto a = trail[(trailHead + k - 1) % trail.size()], c = trail[(trailHead + k) % trail.size()];
             cv.line(fx + a.x * (fw - 1), fy + fh - 1 - a.y * (fh - 1), fx + c.x * (fw - 1), fy + fh - 1 - c.y * (fh - 1), pal::grey);
         }
-        if (handKept && p.gesturePathReady.load())
+        if (hasY && handKept && p.gesturePathReady.load())
         {
             // the kept hand movement: a red dotted loop, with the playhead running along it
             Point<float> prev;
@@ -1856,17 +1915,22 @@ private:
         }
         const int cx = fx + static_cast<int>(mx * (fw - 1)), cy = fy + fh - 1 - static_cast<int>(my * (fh - 1));
         cv.line(cx, fy, cx, fy + fh - 1, pal::red, 1);
-        cv.line(fx, cy, fx + fw - 1, cy, pal::red, 1);
-        cv.rect(cx - 3, cy - 3, 7, 7, pal::red);
-        cv.frame(cx - 3, cy - 3, 7, 7, pal::ink);
-        reg(fx - 1, fy - 1, fw + 20, fh + 2, pad, "morph field: X = clean to broken, Y = source to newest print. the grey trail is your last moves");
+        if (hasY)
+        {
+            cv.line(fx, cy, fx + fw - 1, cy, pal::red, 1);
+            cv.rect(cx - 3, cy - 3, 7, 7, pal::red);
+            cv.frame(cx - 3, cy - 3, 7, 7, pal::ink);
+        }
+        else cv.rect(cx - 1, fy, 3, fh, pal::red);
+        reg(fx - 1, fy - 1, fw + 20, fh + 2, pad, hasY ? "WARP morph field: X = clean to broken, Y = source to newest print. the grey trail is your last moves"
+                                                       : "morph: drag left or right. only this machine moves");
         const int rx = 556;
         cv.text("X", rx, 327, 9, pal::dg);
         cv.text(String(roundToInt(mx * 100)), 620, 327, 10, pal::ink, false, 2);
         cv.text("clean > broken", rx, 335, 8, pal::dg);
         cv.text("Y", rx, 349, 9, pal::dg);
-        cv.text(solo == 0 ? String("SOURCE") : "P" + String(solo), 620, 349, 10, pal::red, false, 2);
-        cv.text("source > newest", rx, 357, 8, pal::dg);
+        cv.text(hasY ? (solo == 0 ? String("SOURCE") : "P" + String(solo)) : String("WARP ONLY"), 620, 349, 10, hasY ? pal::red : pal::grey, false, 2);
+        cv.text(hasY ? "source > newest" : "generation", rx, 357, 8, pal::dg);
         cv.text("KEEP", rx, 371, 9, pal::dg);
         cv.text(handKept ? String(1 << memory) + " BAR" : String("LIVE"), 620, 371, 10, handKept ? pal::red : pal::ink, false, 2);
         cv.text(p.soloLayer.load() > 0 ? "S button holds Y" : (gst & 2) != 0 ? "your hand has it" : handKept ? "hand loop playing" : "touch to take over", rx, 379, 8, pal::dg);
@@ -1875,16 +1939,94 @@ private:
     void drawStatus()
     {
         using namespace warpUI;
-        cv.line(0, 397, GW - 1, 397, pal::line);
+        drawPresetBar();
+        cv.line(0, 411, GW - 1, 411, pal::line);
         static const std::array<const char*, 4> pageHelp {
             "overview: connect sounds and machines. pick each machine's input, the faders set what reaches OUT",
-            "WARP: one source, three printed generations. morph X bends every machine, Y travels through the generations",
+            "WARP: one source, three printed generations. morph X bends WARP, Y travels through the generations",
             "reel: cut, organize and replay a sound as genes. REC fills the reel, it cuts itself at transients",
             "stretch: a sound slowed until it becomes a still surface. HOLD keeps what is on the tape"};
         String help = pageHelp[static_cast<size_t>(std::clamp(page, 0, 3))];
         for (auto it = regions.rbegin(); it != regions.rend(); ++it)
             if (it->id == hover) { help = it->help; break; }
-        cv.text("> " + help, 6, 407, 11, pal::white);
+        if (dropTarget >= 0) help = "drop: the file becomes " + targetName(dropTarget);
+        else if (dropNoteFrames > 0) { --dropNoteFrames; help = dropNote; }
+        cv.text("> " + help, 6, 421, 11, pal::white);
+    }
+
+    int dropTarget = -1;
+    String dropNote;
+    int dropNoteFrames = 0;
+    // 0 source, 1-3 prints, 4 reel
+    int targetFor(int id) const
+    {
+        using namespace warpUI;
+        if (id >= pDisc0 && id < pDisc0 + 3) return id - pDisc0 + 1;
+        if (id >= del0 && id < del0 + 3) return id - del0 + 1;
+        if (id >= tag0 + 1 && id < tag0 + 4) return id - tag0;
+        if (id >= solo1 && id < solo1 + 3) return id - solo1 + 1;
+        if (id == reelObj && page != 3) return 4;
+        if (id == open0 + 1 || id == level0 + 1 || (id >= reelIn0 && id < reelIn0 + 6)) return 4;
+        if (page == 2) return 4;
+        return 0;
+    }
+    static String targetName(int t) { return t == 4 ? String("the REEL") : t == 0 ? String("the source (IN)") : "P" + String(t); }
+    void loadFile(const File& file, int target)
+    {
+        AudioFormatManager formats;
+        formats.registerBasicFormats();
+        std::unique_ptr<AudioFormatReader> reader(formats.createReaderFor(file));
+        if (reader == nullptr || reader->sampleRate <= 0) { dropNote = "could not read " + file.getFileName(); dropNoteFrames = 90; return; }
+        const auto seconds = target == 4 ? 60.0 : 16.0;
+        const auto n = static_cast<int>(std::min<int64>(reader->lengthInSamples, static_cast<int64>(seconds * reader->sampleRate)));
+        AudioBuffer<float> buffer(2, std::max(1, n));
+        reader->read(&buffer, 0, n, 0, true, true);
+        std::vector<warp::Stereo> frames(static_cast<size_t>(n));
+        const auto* l = buffer.getReadPointer(0);
+        const auto* r = reader->numChannels > 1 ? buffer.getReadPointer(1) : l;
+        for (int i = 0; i < n; ++i) frames[static_cast<size_t>(i)] = {l[i], r[i]};
+        const auto ratio = p.currentRate() / reader->sampleRate;
+        std::vector<warp::Stereo> resampled(static_cast<size_t>(std::ceil(n * ratio)) + 1);
+        resampled.resize(static_cast<size_t>(warp::resampleInto(frames, ratio, resampled)));
+        if (resampled.size() < static_cast<size_t>(warp::fftSize)) { dropNote = file.getFileName() + " is too short"; dropNoteFrames = 90; return; }
+        p.dropSample(target, resampled);
+        dropNote = file.getFileName() + " is now " + targetName(target)
+                 + (n < reader->lengthInSamples ? " (first " + String(roundToInt(seconds)) + " s)" : String());
+        dropNoteFrames = 120;
+    }
+
+    // ---------- presets ----------
+    int presetIndex = 0;
+    void loadPreset(int index)
+    {
+        p.applyPreset(index);
+        presetIndex = p.currentPreset();
+        repaint();
+    }
+    void presetMenu()
+    {
+        PopupMenu menu;
+        const auto& list = presets();
+        for (size_t i = 0; i < list.size(); ++i)
+            menu.addItem(static_cast<int>(i) + 1, list[i].name, true, static_cast<int>(i) == presetIndex);
+        menu.showMenuAsync(PopupMenu::Options().withTargetScreenArea(localAreaToGlobal(Rectangle<int>(112, 798, 160, 20))),
+                           [safe = Component::SafePointer<Editor>(this)](int chosen)
+                           {
+                               if (safe != nullptr && chosen > 0) safe->loadPreset(chosen - 1);
+                           });
+    }
+    void drawPresetBar()
+    {
+        using namespace warpUI;
+        presetIndex = p.currentPreset();
+        const auto& list = presets();
+        const auto& now = list[static_cast<size_t>(std::clamp(presetIndex, 0, static_cast<int>(list.size()) - 1))];
+        cv.text("PRESET", 6, 406.2f, 10, pal::soft);
+        button(44, 398, 12, "<", 0, presetPrev, "previous preset");
+        button(58, 398, 84, now.name, 1, presetName, "presets: click for the list. each one is written for one sound goal");
+        button(144, 398, 12, ">", 0, presetNext, "next preset");
+        cv.text(now.goal, 162, 406.2f, 10, pal::white);
+        cv.text("drop audio on IN, P1-P3 or REEL", 634, 406.2f, 9, pal::soft, false, 2);
     }
 
     // ---------- analysis ----------

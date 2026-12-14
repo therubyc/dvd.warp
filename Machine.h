@@ -287,6 +287,56 @@ public:
         }
     }
 
+    // Delete print row 1..count. The later prints move up so the generations stay in order.
+    void deletePrint(int row) noexcept
+    {
+        if (row < 1 || row > count) return;
+        const ContentEdit edit(edits);
+        const auto freed = active[static_cast<size_t>(row - 1)];
+        for (int k = row - 1; k < count - 1; ++k) active[static_cast<size_t>(k)] = active[static_cast<size_t>(k + 1)];
+        active[static_cast<size_t>(count - 1)] = freed;
+        --count;
+        layers[static_cast<size_t>(freed)].length = 0;
+        printBends[static_cast<size_t>(freed)].fill(0);
+        if (freezeBuffer == freed) freezeBuffer = -1;
+        lastMode = -1;
+    }
+
+    // A dropped file: row 0 becomes the held source, rows 1..3 replace that print or add the next one.
+    // Audio thread; frames are already at this rate. Longer files are cut to the layer's 16 seconds.
+    void loadSample(int row, const std::vector<Stereo>& frames, float x) noexcept
+    {
+        if (frames.size() < static_cast<size_t>(fftSize)) return;
+        const ContentEdit edit(edits);
+        row = std::clamp(row, 0, 3);
+        int buffer = 0;
+        if (row > 0)
+        {
+            if (row > count) row = count + 1;
+            if (row > 3) return;
+            if (row > count) ++count;
+            buffer = active[static_cast<size_t>(row - 1)];
+            if (printing && buffer == spare) printing = false;
+            printBends[static_cast<size_t>(buffer)].fill(0);
+        }
+        auto& layer = layers[static_cast<size_t>(buffer)];
+        const auto n = std::min(frames.size(), layer.samples.size());
+        std::copy(frames.begin(), frames.begin() + static_cast<std::ptrdiff_t>(n), layer.samples.begin());
+        layer.length = static_cast<int>(n);
+        layer.offset = 0;
+        if (freezeBuffer == buffer) freezeBuffer = -1;
+        if (row == 0)
+        {
+            printing = false;
+            frozen = true;
+            liveDrift = 0;
+            spectral.reset();
+            diffusion.reset();
+            resetReader(x);
+        }
+        lastMode = -1;
+    }
+
     Stereo process(Stereo input, const Controls& c, double beat, double bpm = 120.0, bool running = true)
     {
         bool live = false;

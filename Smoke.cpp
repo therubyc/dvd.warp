@@ -2,11 +2,13 @@
 #include "Gesture.h"
 #include "Reel.h"
 #include "Stretch.h"
+#include "Presets.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <iostream>
 
 using namespace warp;
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter();
+void warpApplyPreset(juce::AudioProcessor&, int);
 
 int main()
 {
@@ -341,6 +343,39 @@ int main()
     ok &= require(motionView.first < tracePoints && motionView.cursor >= 0.0f && motionView.cursor <= 1.0f,
                   "motion view exposes captured history and its cursor");
 
+    {
+        // 0.7: a dropped file becomes the source or a print, and prints can be deleted
+        // on the heap: two machines on the stack overflow Windows' 1 MB main thread stack
+        auto owned = std::make_unique<Machine>();
+        auto& m = *owned;
+        m.prepare(rate, false);
+        std::vector<Stereo> tone(48000), other(24000);
+        for (size_t i = 0; i < tone.size(); ++i) tone[i] = Stereo {0.2f, 0.2f} * std::sin(tau * static_cast<float>(i) * 220.0f / 48000.0f);
+        for (size_t i = 0; i < other.size(); ++i) other[i] = Stereo {0.3f, -0.3f} * std::sin(tau * static_cast<float>(i) * 330.0f / 48000.0f);
+        m.loadSample(0, tone, 0.5f);
+        ok &= require(m.frozen && m.snapshot().source.size() == tone.size(), "a dropped file becomes the held source");
+        m.loadSample(1, other, 0.5f);
+        m.loadSample(3, tone, 0.5f);
+        ok &= require(m.count == 2, "a drop past the last print adds the next one");
+        m.deletePrint(1);
+        const auto after = m.snapshot();
+        ok &= require(m.count == 1 && after.prints[0].size() == tone.size(), "deleting P1 moves P2 up");
+        m.deletePrint(1);
+        ok &= require(m.count == 0 && m.printSample(1, 0).l == 0.0f, "all prints can be deleted");
+        Controls cc;
+        bool fine = true;
+        for (int i = 0; i < 4800; ++i) { const auto o = m.process({}, cc, i / 400.0, bpm, true); fine &= std::isfinite(o.l); }
+        ok &= require(fine, "the machine plays a dropped source");
+        auto ownedReel = std::make_unique<Reel>();
+        auto& r = *ownedReel;
+        r.prepare(rate);
+        std::vector<Stereo> hits(96000);
+        for (size_t i = 0; i < hits.size(); ++i)
+            hits[i] = Stereo {1, 1} * (0.6f * std::exp(-static_cast<float>(i % 12000) / 800.0f) * std::sin(static_cast<float>(i) * 0.05f));
+        r.loadTape(hits);
+        ok &= require(r.recorded() == 96000 && r.splicesUsed() >= 4, "a dropped file becomes the reel, cut at its hits");
+    }
+
     struct TestPlayHead final : juce::AudioPlayHead
     {
         juce::Optional<PositionInfo> getPosition() const override { return position; }
@@ -417,6 +452,31 @@ int main()
         ok &= require(unplayed == state, "a loaded state is saved unchanged before playback");
         reloaded->prepareToPlay(reloadRate, 128);
         ok &= require(renderSilence(*reloaded, 0.0) > 0.01f, "a reloaded instance plays the saved capture");
+    }
+    {
+        // every factory preset keeps the output finite and below clipping on a loud input
+        for (int k = 0; k < static_cast<int>(warp::presets().size()); ++k)
+        {
+            warpApplyPreset(*plugin, k);
+            float peak = 0;
+            bool finiteOut = true;
+            for (int n = 0; n < 400; ++n)
+            {
+                testPlayHead.position.setPpqPosition(n * 128 * bpm / (60 * rate));
+                for (int i = 0; i < 128; ++i)
+                {
+                    const auto v = 0.8f * std::sin(tau * (n * 128 + i) * 110 / static_cast<float>(rate)) * ((n / 20) % 2 ? 1.0f : 0.2f);
+                    block.setSample(0, i, v);
+                    block.setSample(1, i, v);
+                }
+                plugin->processBlock(block, midi);
+                for (int c = 0; c < 2; ++c)
+                    for (int i = 0; i < 128; ++i) finiteOut &= std::isfinite(block.getSample(c, i));
+                peak = std::max(peak, block.getMagnitude(0, 128));
+            }
+            ok &= require(finiteOut && peak < 4.0f, warp::presets()[static_cast<size_t>(k)].name);
+        }
+        warpApplyPreset(*plugin, 0);
     }
     if (auto* editor = plugin->createEditorIfNeeded())
     {

@@ -1,4 +1,12 @@
-# dvd.warp · Prototype 0.6.2
+# dvd.warp · Prototype 0.7.0
+
+
+## 0.7: presets, dropped samples, morph per machine
+
+- **Presets**: the bar at the bottom. `<` and `>` step through them, the name opens the list. Each preset is written for one sound goal, see [docs/presets.md](docs/presets.md) for the goals and how they were checked.
+- **Drop audio files** (wav, aiff, flac, ogg, and mp3 where the system decodes it) onto IN to make the file the held source, onto P1-P3 to use it as that print, or onto REEL to load it as the reel, cut at its transients.
+- **Delete prints** with the small x next to P1-P3 on the overview. The newer prints move up.
+- **Morph is per machine**: on the WARP, REEL and STRETCH pages the morph bar only moves that machine. On the overview each machine has its own morph lane. Morph Y (the generation) and KEEP belong to WARP.
 
 Stereo audio effect with VST3 and Standalone builds for Windows, macOS, and Linux. The DVD has a source and three printed generations. A moving reader and a frozen spectrum share the source. The spectrum's amplitude can warp the reader position. The Follow mode plays sixteenths across generations.
 

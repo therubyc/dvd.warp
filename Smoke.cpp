@@ -345,7 +345,9 @@ int main()
 
     {
         // 0.7: a dropped file becomes the source or a print, and prints can be deleted
-        Machine m;
+        // on the heap: two machines on the stack overflow Windows' 1 MB main thread stack
+        auto owned = std::make_unique<Machine>();
+        auto& m = *owned;
         m.prepare(rate, false);
         std::vector<Stereo> tone(48000), other(24000);
         for (size_t i = 0; i < tone.size(); ++i) tone[i] = Stereo {0.2f, 0.2f} * std::sin(tau * static_cast<float>(i) * 220.0f / 48000.0f);
@@ -364,7 +366,8 @@ int main()
         bool fine = true;
         for (int i = 0; i < 4800; ++i) { const auto o = m.process({}, cc, i / 400.0, bpm, true); fine &= std::isfinite(o.l); }
         ok &= require(fine, "the machine plays a dropped source");
-        Reel r;
+        auto ownedReel = std::make_unique<Reel>();
+        auto& r = *ownedReel;
         r.prepare(rate);
         std::vector<Stereo> hits(96000);
         for (size_t i = 0; i < hits.size(); ++i)
